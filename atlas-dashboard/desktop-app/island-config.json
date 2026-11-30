@@ -1,0 +1,8 @@
+{
+  "hideAfterSeconds": 60,
+  "collapseAfterSeconds": 6,
+  "chatCollapseSeconds": 15,
+  "replyHoldSeconds": 6,
+  "keepVisible": false,
+  "hotkey": "Control+Alt+A"
+}

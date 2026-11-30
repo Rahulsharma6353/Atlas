@@ -1,0 +1,21 @@
+{
+  "name": "Atlas",
+  "id": "atlas",
+  "role": "main_manager",
+  "repository": "Rahulsharma6353/Atlas",
+  "visibility": "private",
+  "sync_scope": [
+    "agent definitions",
+    "shared non-secret configuration",
+    "coordination artifacts",
+    "repository-safe skills",
+    "non-secret operational data"
+  ],
+  "excluded_scope": [
+    "credentials and tokens",
+    "raw private chats",
+    "session databases",
+    "logs",
+    "private memory"
+  ]
+}

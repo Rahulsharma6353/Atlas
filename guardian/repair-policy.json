@@ -1,0 +1,33 @@
+{
+  "enabled": false,
+  "autonomous_deep_repair": false,
+  "check_interval_seconds": 15,
+  "simple_restart_attempts": 2,
+  "deep_repair_cooldown_seconds": 600,
+  "minimum_free_disk_gb": 5,
+  "ensure_electron_ui": false,
+  "repair_weekly_backup_task": true,
+  "repair_antigravity_task": true,
+  "allowed_roots": [
+    "D:\\Atlas",
+    "C:\\Users\\User\\AppData\\Local\\hermes\\hermes-agent\\venv"
+  ],
+  "protected_paths": [
+    "D:\\Atlas\\voice-live\\.env",
+    "D:\\Atlas\\home\\.env",
+    "D:\\Atlas\\Obsidian",
+    "D:\\Atlas\\Backups",
+    "D:\\Atlas\\models"
+  ],
+  "forbidden_actions": [
+    "delete user data",
+    "modify credentials, API keys, passwords, or tokens",
+    "disable Windows security",
+    "format or repartition drives",
+    "reboot or shut down Windows",
+    "install unknown software",
+    "delete Obsidian memory",
+    "delete backups",
+    "change unrelated projects"
+  ]
+}

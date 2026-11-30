@@ -1,0 +1,63 @@
+{
+  "schema_version": 1,
+  "models": {
+    "default": {
+      "provider": "openai-codex",
+      "model": "gpt-5.4-mini",
+      "reasoning_effort": "low",
+      "use_for": [
+        "general questions and explanations",
+        "captions, hooks, email, and rewriting",
+        "routine research and summaries",
+        "file and desktop operations",
+        "simple code changes",
+        "scheduling and repetitive tasks"
+      ]
+    },
+    "high_context": {
+      "alias": "sol",
+      "provider": "openai-codex",
+      "model": "gpt-5.6-sol",
+      "reasoning_effort": "high",
+      "use_for": [
+        "deep multi-source research",
+        "long documents and conversations",
+        "complex coding and debugging",
+        "product strategy and architecture",
+        "finance and business analysis",
+        "brand strategy and detailed storyboards",
+        "major Atlas or Hermes changes",
+        "high-stakes or ambiguous decisions"
+      ]
+    },
+    "aliases": {
+      "normal": "openai-codex/gpt-5.4-mini",
+      "sol": "openai-codex/gpt-5.6-sol"
+    }
+  },
+  "skills": {
+    "enabled_count": 62,
+    "disabled_count": 18,
+    "disabled": [
+      "airtable",
+      "ascii-art",
+      "ascii-video",
+      "box",
+      "design-md",
+      "himalaya",
+      "manim-video",
+      "maps",
+      "merge-reconciler",
+      "nano-pdf",
+      "obsidian",
+      "openhue",
+      "opencode",
+      "pretext",
+      "songsee",
+      "teams-meeting-pipeline",
+      "touchdesigner-mcp",
+      "weights-and-biases"
+    ]
+  },
+  "data_policy": "This file contains non-secret operational preferences only. Credentials, private memory, chats, sessions, and logs remain local."
+}

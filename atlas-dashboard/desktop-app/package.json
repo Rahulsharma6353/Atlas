@@ -1,0 +1,14 @@
+{
+  "name": "atlas-dashboard",
+  "productName": "Atlas",
+  "version": "2.0.0",
+  "description": "Atlas Personal AI Desktop OS & Autonomous PC Operator",
+  "main": "main.cjs",
+  "private": true,
+  "scripts": {
+    "start": "electron ."
+  },
+  "devDependencies": {
+    "electron": "^35.2.0"
+  }
+}

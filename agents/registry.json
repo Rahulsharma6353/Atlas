@@ -1,0 +1,19 @@
+{
+  "schema_version": 1,
+  "main_manager": "atlas",
+  "agents": [
+    {
+      "id": "atlas",
+      "name": "Atlas",
+      "role": "main_manager",
+      "manager": null,
+      "status": "active",
+      "responsibilities": [
+        "register and coordinate all agents",
+        "assign work and resolve conflicts",
+        "maintain shared non-secret data",
+        "enforce repository and synchronization policy"
+      ]
+    }
+  ]
+}

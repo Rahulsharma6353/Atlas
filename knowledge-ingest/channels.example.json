@@ -1,0 +1,13 @@
+{
+  "_note": "Example channel configuration for knowledge-ingest. Copy to channels.json locally to customize.",
+  "channels": [
+    {
+      "key": "mit-ocw",
+      "name": "MIT OpenCourseWare",
+      "url": "https://www.youtube.com/@mitocw/videos",
+      "topics": ["computer-science", "engineering"],
+      "language": "en",
+      "verified": true
+    }
+  ]
+}

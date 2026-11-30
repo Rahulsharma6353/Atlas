@@ -1,0 +1,18 @@
+{
+  "atlas_hi_ref_1.wav": {
+    "lang": "hi",
+    "text": "Good morning, sir. Atlas online है. आज के लिए मैं तयार हूँ. Sir, आज हमारे पास कुछ important tasks हैं. मेरे हिसाब से हमें सबसे पहले high priority काम complete करने चाहिए. Sir, मेरे पास इसका एक बहतर solution है. अगर आप अलाओ चाहिए."
+  },
+  "atlas_hi_ref_2.wav": {
+    "lang": "hi",
+    "text": "गुद मॉर्निंग सर्, आज का दिन काफी प्रोडक्टिव हो सकता है, बताओ कहां से शुरू करें, वैसे आज का क्या प्लान है, पिछले प्रोजेक्ट को कंटिन्यू करना है या कुछ नया शुरू करें, अच्छा फिर क्या हुआ, खोड़ा डीटेल में बताओ, हम्, मुझ"
+  },
+  "atlas_en_ref_1.wav": {
+    "lang": "en",
+    "text": "Good morning, sir. Atlas Online. What are we working on today? So, where did we leave off yesterday? Interesting. What made you think of that? Give me a moment. There might be a simpler way to do this. Actually, we don't need to rebuild the entire system. A few changes should..."
+  },
+  "atlas_en_ref_2.wav": {
+    "lang": "en",
+    "text": "completely different things. Looking at the numbers, we're heading in the right direction, but there's still room for improvement. I disagree. That would solve the immediate problem without addressing the actual cause. Well, that certainly wasn't part of the plan. Another ambitious idea?"
+  }
+}
