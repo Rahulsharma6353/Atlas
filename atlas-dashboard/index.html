@@ -1077,8 +1077,8 @@ body:not(.panel-open) .bpanel{display:none!important}
 .nav .txt b{font-size:13.5px;font-weight:600;color:var(--text)}
 .nav .txt span{font-size:12px;color:var(--muted)}
 .botrow>a{padding-right:34px}
-.side-foot{padding:8px 2px 0;border-top:1px solid var(--nod-border-subtle)}
-.side-foot .profile{display:flex;align-items:center;gap:2px;padding:2px;border-radius:12px;min-width:0;overflow:hidden}
+.side-foot{display:block;width:100%;box-sizing:border-box;padding:8px 4px 2px;border-top:1px solid var(--nod-border-subtle)}
+.side-foot .profile{display:flex;align-items:center;gap:4px;padding:2px 4px 2px 2px;border-radius:12px;width:100%;min-width:0;flex:1;box-sizing:border-box;overflow:visible}
 .side-foot .profile:hover{background:transparent}
 .side-foot .pbtn{padding:4px 5px;gap:8px;border-radius:10px;flex:1;min-width:0;overflow:hidden}
 .side-foot .pbtn:hover{background:var(--nod-hover)}
@@ -1086,7 +1086,8 @@ body:not(.panel-open) .bpanel{display:none!important}
 :root:not([data-theme="light"]) .side-foot .me{color:#ffd0d9}
 .side-foot .txt b{font-size:12.5px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
 .side-foot .txt span{font-size:11px}
-.side-foot .round.sm-ico{width:28px;height:28px;border-radius:8px;background:transparent;color:var(--muted);font-size:13.5px;flex:none}
+.side-foot .round.sm-ico{width:30px;height:30px;padding:0;display:grid;place-items:center;border-radius:8px;background:transparent;color:var(--muted);font-size:13.5px;flex:none;overflow:visible}
+.side-foot .round.sm-ico svg.i{width:17px;height:17px;display:block;overflow:visible}
 .side-foot .round.sm-ico:hover{background:var(--nod-hover);color:var(--text)}
 body.side-collapsed .nod-brand-name,
 body.side-collapsed #searchBtn,
@@ -1171,7 +1172,7 @@ body.on-chat .top,.top{background:var(--nod-bg);border-bottom:1px solid var(--no
   <symbol id="i-pulse" viewBox="0 0 24 24"><path d="M3 12h4l3-8 4 16 3-8h4"/></symbol>
   <symbol id="i-brain" viewBox="0 0 24 24"><path d="M12 4a3 3 0 0 0-5.8 1A3.5 3.5 0 0 0 4 11a3.5 3.5 0 0 0 2 6 3 3 0 0 0 6 1V4z"/><path d="M12 4a3 3 0 0 1 5.8 1A3.5 3.5 0 0 1 20 11a3.5 3.5 0 0 1-2 6 3 3 0 0 1-6 1"/></symbol>
   <symbol id="i-mic" viewBox="0 0 24 24"><rect x="9" y="3" width="6" height="12" rx="3"/><path d="M5 11a7 7 0 0 0 14 0M12 18v3"/></symbol>
-  <symbol id="i-cog" viewBox="0 0 24 24"><circle cx="12" cy="12" r="3"/><path d="M19.4 15a1.7 1.7 0 0 0 .3 1.8l.1.1a2 2 0 1 1-2.8 2.8l-.1-.1a1.7 1.7 0 0 0-1.8-.3 1.7 1.7 0 0 0-1 1.5V21a2 2 0 1 1-4 0v-.1a1.7 1.7 0 0 0-1.1-1.5 1.7 1.7 0 0 0-1.8.3l-.1.1a2 2 0 1 1-2.8-2.8l.1-.1a1.7 1.7 0 0 0 .3-1.8 1.7 1.7 0 0 0-1.5-1H3a2 2 0 1 1 0-4h.1a1.7 1.7 0 0 0 1.5-1.1 1.7 1.7 0 0 0-.3-1.8l-.1-.1a2 2 0 1 1 2.8-2.8l.1.1a1.7 1.7 0 0 0 1.8.3H9a1.7 1.7 0 0 0 1-1.5V3a2 2 0 1 1 4 0v.1a1.7 1.7 0 0 0 1 1.5 1.7 1.7 0 0 0 1.8-.3l.1-.1a2 2 0 1 1 2.8 2.8l-.1.1a1.7 1.7 0 0 0-.3 1.8V9a1.7 1.7 0 0 0 1.5 1H21a2 2 0 1 1 0 4h-.1a1.7 1.7 0 0 0-1.5 1z"/></symbol>
+  <symbol id="i-cog" viewBox="-1 -1 26 26"><circle cx="12" cy="12" r="3"/><path d="M19.4 15a1.7 1.7 0 0 0 .3 1.8l.1.1a2 2 0 1 1-2.8 2.8l-.1-.1a1.7 1.7 0 0 0-1.8-.3 1.7 1.7 0 0 0-1 1.5V21a2 2 0 1 1-4 0v-.1a1.7 1.7 0 0 0-1.1-1.5 1.7 1.7 0 0 0-1.8.3l-.1.1a2 2 0 1 1-2.8-2.8l.1-.1a1.7 1.7 0 0 0 .3-1.8 1.7 1.7 0 0 0-1.5-1H3a2 2 0 1 1 0-4h.1a1.7 1.7 0 0 0 1.5-1.1 1.7 1.7 0 0 0-.3-1.8l-.1-.1a2 2 0 1 1 2.8-2.8l.1.1a1.7 1.7 0 0 0 1.8.3H9a1.7 1.7 0 0 0 1-1.5V3a2 2 0 1 1 4 0v.1a1.7 1.7 0 0 0 1 1.5 1.7 1.7 0 0 0 1.8-.3l.1-.1a2 2 0 1 1 2.8 2.8l-.1.1a1.7 1.7 0 0 0-.3 1.8V9a1.7 1.7 0 0 0 1.5 1H21a2 2 0 1 1 0 4h-.1a1.7 1.7 0 0 0-1.5 1z"/></symbol>
   <symbol id="i-server" viewBox="0 0 24 24"><rect x="3" y="4" width="18" height="7" rx="2"/><rect x="3" y="13" width="18" height="7" rx="2"/><path d="M7 7.5h.01M7 16.5h.01"/></symbol>
   <symbol id="i-image" viewBox="0 0 24 24"><rect x="3" y="4" width="18" height="16" rx="2"/><circle cx="9" cy="10" r="1.6"/><path d="M21 16l-5-5-9 9"/></symbol>
   <symbol id="i-cpu" viewBox="0 0 24 24"><rect x="6" y="6" width="12" height="12" rx="2"/><path d="M9 2v4M15 2v4M9 18v4M15 18v4M2 9h4M2 15h4M18 9h4M18 15h4"/></symbol>
@@ -2040,7 +2041,7 @@ const loadSettings = () => load('settings', () => api('/api/settings', { timeout
     if (S.settings.owner_name && (!profile.name || profile.name === 'Atlas User')) {
       profile.name = clip(S.settings.owner_name, 60);
       renderProfile();
-      renderStream();
+      if (typeof renderChat === 'function') renderChat();
     }
   }
   if (page === 'settings' && !S.formDirty) fillSettingsForm();
@@ -7156,6 +7157,7 @@ function wire() {
 wire();
 wireRooms();
 route();
+loadSettings();
 setInterval(tick, 1000);
 })();
 </script>
