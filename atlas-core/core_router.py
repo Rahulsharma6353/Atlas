@@ -49,11 +49,12 @@ SCREEN_QUESTIONS = {
 
 def literal_launch(text):
     text = re.sub(r'^(?:hey\s+)?atlas[\s,:-]*', '', str(text or '').strip(), flags=re.I)
-    text = re.sub(r'^(?:please|can you|could you|would you|will you|kindly)\s+', '', text, flags=re.I)
-    text = re.sub(r'^please\s+', '', text, flags=re.I).strip().rstrip('.!?')
-    match = re.fullmatch(r'(open|launch|start|visit|go to|browse to)\s+(.+)', text, re.I)
+    text = re.sub(r'^(?:please|can you|could you|would you|will you|kindly)[\s,:-]+', '', text, flags=re.I)
+    text = re.sub(r'^please[\s,:-]+', '', text, flags=re.I).strip().strip(' ,.;:!?')
+    match = re.fullmatch(r'(open|launch|start|visit|go to|browse to)[\s,:-]+(.+)', text, re.I)
     if not match: return None
     verb, target = match.groups()
+    target = target.strip().strip(' ,.;:!?')
     lower = target.casefold()
     if lower in APPS and verb.casefold() in ('open', 'launch', 'start'):
         return ('app', 'open ' + ('downloads folder' if lower == 'downloads' else lower))

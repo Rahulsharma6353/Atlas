@@ -239,6 +239,223 @@ def build_site_search_url(site: str, query: str) -> str:
 
 _SEARCHABLE_SITES_PAT = r"(?:youtube|yt|google|github|wikipedia|wiki|reddit|linkedin|twitter|x|amazon|gmail|google\s+drive|drive|canva)"
 
+_YT_SEARCH_CACHE: dict[str, tuple[float, list[dict[str, str]]]] = {}
+_YT_CACHE_LOCK = threading.Lock()
+
+
+def normalize_spoken_command(text: str) -> str:
+    """Normalize Whisper STT pause-commas and polite wrappers without altering search queries."""
+    s = str(text or "").strip()
+    s = re.sub(r"^(?:(?:hey|hi|hello|ok|okay|yo)\s+)?atlas[\s,.:;!?-]*", "", s, flags=re.I)
+    s = re.sub(
+        r"^(?:please\s+|kindly\s+)*(?:(?:can|could|would|will)\s+you(?:\s+(?:please|kindly|just))?[\s,:-]+)(?!(?:tell|explain|describe|define)\b)",
+        "",
+        s,
+        flags=re.I,
+    )
+    s = re.sub(r"^(?:please|kindly)[\s,:-]+", "", s, flags=re.I).strip()
+    s = re.sub(
+        r"^(open|launch|start|visit|go\s+to|browse(?:\s+to)?|play|search(?:\s+for)?|look\s+up|find|click|tap|select|choose)\s*[,;:-]+\s*",
+        r"\1 ",
+        s,
+        flags=re.I,
+    )
+    return s.strip(" ,.;:!?")
+
+
+def resolve_youtube_results(query: str, limit: int = 5, timeout: float = 4.0) -> list[dict[str, str]]:
+    """Resolve top organic YouTube videos ({video_id, title, url}) directly without requiring an API key."""
+    q = str(query or "").strip()
+    if not q:
+        return []
+    cache_key = q.casefold()
+    now = time.time()
+    with _YT_CACHE_LOCK:
+        cached = _YT_SEARCH_CACHE.get(cache_key)
+        if cached and (now - cached[0]) < 600 and cached[1]:
+            return list(cached[1][:limit])
+
+    url = "https://www.youtube.com/results?" + urllib.parse.urlencode({"search_query": q})
+    req = urllib.request.Request(
+        url,
+        headers={
+            "User-Agent": (
+                "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
+                "AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
+            ),
+            "Accept-Language": "en-US,en;q=0.9",
+        },
+    )
+    items: list[dict[str, str]] = []
+    seen_ids: set[str] = set()
+    try:
+        with urllib.request.urlopen(req, timeout=timeout) as resp:
+            html = resp.read().decode("utf-8", "ignore")
+        m = re.search(r"var\s+ytInitialData\s*=\s*(\{.+?\});</script>", html)
+        if m:
+            data = json.loads(m.group(1))
+
+            def _walk(node: Any) -> None:
+                if len(items) >= max(limit, 5):
+                    return
+                if isinstance(node, dict):
+                    vr = node.get("videoRenderer")
+                    if isinstance(vr, dict):
+                        vid = str(vr.get("videoId") or "").strip()
+                        runs = (vr.get("title") or {}).get("runs") or []
+                        title = "".join(str(r.get("text") or "") for r in runs if isinstance(r, dict)).strip()
+                        if not title:
+                            title = str((vr.get("title") or {}).get("simpleText") or "").strip()
+                        if vid and len(vid) == 11 and vid not in seen_ids:
+                            seen_ids.add(vid)
+                            items.append({
+                                "video_id": vid,
+                                "title": title or q,
+                                "url": f"https://www.youtube.com/watch?v={vid}",
+                            })
+                    for v in node.values():
+                        if len(items) >= max(limit, 5):
+                            break
+                        _walk(v)
+                elif isinstance(node, list):
+                    for elem in node:
+                        if len(items) >= max(limit, 5):
+                            break
+                        _walk(elem)
+
+            _walk(data)
+
+        if not items:
+            for vid, raw_title in re.findall(
+                r'"videoRenderer":\{"videoId":"([A-Za-z0-9_-]{11})".*?"title":\{"runs":\[\{"text":"((?:\\.|[^"\\])+)"',
+                html,
+            ):
+                if vid not in seen_ids:
+                    seen_ids.add(vid)
+                    try:
+                        clean_title = json.loads(f'"{raw_title}"')
+                    except Exception:
+                        clean_title = raw_title
+                    items.append({
+                        "video_id": vid,
+                        "title": clean_title or q,
+                        "url": f"https://www.youtube.com/watch?v={vid}",
+                    })
+                    if len(items) >= max(limit, 5):
+                        break
+    except Exception:
+        return []
+
+    if items:
+        with _YT_CACHE_LOCK:
+            _YT_SEARCH_CACHE[cache_key] = (now, items)
+    return items[:limit]
+
+
+_ORDINAL_WORDS = {
+    "first": 1, "1st": 1, "one": 1, "1": 1, "#1": 1, "top": 1,
+    "second": 2, "2nd": 2, "two": 2, "2": 2, "#2": 2,
+    "third": 3, "3rd": 3, "three": 3, "3": 3, "#3": 3,
+    "fourth": 4, "4th": 4, "four": 4, "4": 4, "#4": 4,
+    "fifth": 5, "5th": 5, "five": 5, "5": 5, "#5": 5,
+}
+
+
+def parse_ordinal_result_intent(text: str) -> int | None:
+    """Parse follow-up requests like 'Can you click one first result?' or 'can you click one first video?'.
+
+    Returns 1-based index (1..5) or None.
+    """
+    cleaned = normalize_spoken_command(strip_new_tab_phrase(text))
+    if not cleaned:
+        return None
+    # Match e.g. 'click one first result' ('one' = Whisper STT for 'on'), 'click on the 1st video', 'play first result'
+    m = re.fullmatch(
+        r"(?:click|double[\s-]?click|tap|open|select|choose|pick|play)"
+        r"(?:\s+(?:on|one|at))?"
+        r"(?:\s+(?:the|a|an))?"
+        r"\s+(first|1st|top|second|2nd|third|3rd|fourth|4th|fifth|5th|one|#?[1-5])"
+        r"(?:\s+(?:search|youtube|video))?"
+        r"\s+(?:result|results|video|song|track|link|item|option)(?:\s+(?:there|here|on\s+(?:the\s+)?(?:page|screen|youtube)))?",
+        cleaned,
+        re.I,
+    )
+    if m:
+        return _ORDINAL_WORDS.get(m.group(1).lower(), 1)
+
+    m_rev = re.fullmatch(
+        r"(?:click|tap|open|select|choose|play)(?:\s+(?:on|the))?\s+(?:result|video|link|item)\s+#?([1-5])",
+        cleaned,
+        re.I,
+    )
+    if m_rev:
+        return int(m_rev.group(1))
+    return None
+
+
+def parse_youtube_play_intent(text: str, active_site: str = "") -> tuple[str, bool] | None:
+    """Parse requests to directly PLAY a song/video on YouTube (returns (song_query, new_tab) or None)."""
+    raw = str(text or "").strip()
+    if not raw or parse_ordinal_result_intent(raw) is not None:
+        return None
+    new_tab = wants_new_tab(raw)
+    cleaned = normalize_spoken_command(strip_new_tab_phrase(raw))
+    if not cleaned:
+        return None
+
+    # Strip trailing clauses like "that you open(ed) on YouTube" / "which is open on YouTube" / "on YouTube"
+    explicit_yt = False
+    m_that_open = re.fullmatch(
+        r"play\s+(.+?)\s+(?:that|which)\s+(?:you\s+|we\s+|i\s+|is\s+|are\s+)?(?:already\s+)?(?:open(?:ed)?|search(?:ed)?|showing)\s+(?:on|in|inside)\s+(?:youtube|yt|the\s+browser|chrome)",
+        cleaned,
+        re.I,
+    )
+    song = ""
+    if m_that_open:
+        song = m_that_open.group(1).strip(" \"'`,.;:!?")
+        explicit_yt = True
+    else:
+        yt_patterns = (
+            r"^(?:open\s+)?(?:youtube|yt)\s+and\s+play\s+(.+)$",
+            r"^(?:in|on|inside)\s+(?:youtube|yt)[\s,:-]+(?:please\s+)?play\s+(.+)$",
+            r"^play\s+(.+?)\s+(?:on|in|inside|from)\s+(?:youtube|yt)$",
+            r"^(?:youtube|yt)\s+(?:pe|par|mein|me)\s+(.+?)\s+(?:chalao|baja\s*do|bajao|play\s+karo|laga\s*do)$",
+        )
+        for pat in yt_patterns:
+            m_yt = re.match(pat, cleaned, re.I)
+            if m_yt:
+                song = m_yt.group(1).strip(" \"'`,.;:!?")
+                explicit_yt = True
+                break
+
+    if not explicit_yt:
+        # Bare "Play, Ordinary Music" / "play ordinary music" when YouTube is active OR query clearly names music/song
+        m_bare = re.fullmatch(r"play\s+(.+)", cleaned, re.I)
+        if m_bare:
+            cand = m_bare.group(1).strip(" \"'`,.;:!?")
+            cand_low = cand.lower()
+            reserved = {
+                "pause", "or pause", "media", "music", "that", "that music", "that song", "that video",
+                "the music", "the song", "the video", "this", "this music", "this song", "this video",
+                "it", "audio", "my favorite music", "my favourite music", "my favorite song", "my favourite song",
+            }
+            if (
+                cand
+                and cand_low not in reserved
+                and not re.match(r"^(?:desktop\s+)?(?:macro|workflow|skill|recording)\b", cand_low)
+                and (
+                    active_site == "youtube"
+                    or bool(re.search(r"\b(?:music|song|songs|lyrics|lofi|beats|playlist|official\s+video|track|audio|bhajan|gaana)\b", cand_low))
+                )
+            ):
+                song = cand
+
+    if not song:
+        return None
+    if song.lower() in ("my favorite music", "my favourite music", "my favorite song", "my favourite song"):
+        return None
+    return song, new_tab
+
 
 def parse_contextual_or_site_search(text: str, active_site: str = "") -> tuple[str, str, str, bool] | None:
     """Parse site-scoped ('in YouTube, search X') or contextual ('on this, search X') search intents.
@@ -250,7 +467,8 @@ def parse_contextual_or_site_search(text: str, active_site: str = "") -> tuple[s
         return None
     new_tab = wants_new_tab(raw)
     cleaned = strip_new_tab_phrase(raw)
-    cleaned = re.sub(r"^(?:please\s+|kindly\s+|now\s+)+", "", cleaned, flags=re.I).strip(" .!?")
+    cleaned = re.sub(r"^(?:please\s+|kindly\s+|now\s+)+", "", cleaned, flags=re.I).strip(" ,.;:!?")
+    cleaned = re.sub(r"^(search(?:\s+for)?|look\s+up|find)\s*[,;:-]+\s*", r"\1 ", cleaned, flags=re.I)
     if not cleaned:
         return None
 
@@ -445,6 +663,15 @@ class _PlaywrightSession:
             text = str(payload.get("text") or "").strip()
             if x is not None and y is not None:
                 page.mouse.click(float(x), float(y))
+            elif selector.startswith("nth_result:"):
+                try:
+                    n_idx = max(0, int(selector.split(":", 1)[1]) - 1)
+                except ValueError:
+                    n_idx = 0
+                loc = page.locator("ytd-video-renderer a#video-title, a#video-title-link, #search a:has(h3), main a[href], article a[href]")
+                count = loc.count()
+                if count > 0:
+                    loc.nth(min(n_idx, count - 1)).click(timeout=6000)
             elif selector:
                 page.locator(selector).first.click(timeout=6000)
             elif text:
@@ -1018,7 +1245,7 @@ class BotComputerManager:
             return None
         bid = validate_bot_id(bot_id)
         new_tab = wants_new_tab(text)
-        core_text = strip_new_tab_phrase(text)
+        core_text = normalize_spoken_command(strip_new_tab_phrase(text))
         wants_save = bool(re.search(r"\b(?:and\s+)?(?:save|remember|store|keep|note\s+down|bookmark)\b", core_text, re.I))
         browser_open = self.is_browser_open(bid)
         wants_ext_chrome = bool(re.search(r"\b(?:in\s+chrome|(?:in|using|with)\s+(?:my\s+)?(?:chrome\s+)?profile)\b", core_text, re.I))
@@ -1077,13 +1304,62 @@ class BotComputerManager:
                 "bot_computer": res_with_handoff,
             }
 
-        # 0c. Site-scoped ('in YouTube, search ordinary music') & Contextual ('on this, search ordinary music') search
+        # 0c. Direct YouTube auto-play, Ordinal result/video click, & Site-scoped/Contextual search
         if not wants_ext_chrome and (
             browser_open
             or bid != "atlas"
             or re.search(r"\b(?:live|your|bot(?:'s)?|built[\s-]?in)\s+(?:browser|computer)\b", text, re.I)
         ):
-            active_sk = site_key_from_url(self._load(bid).get("current_url", ""))
+            st_cur = self._load(bid)
+            cur_url = str(st_cur.get("current_url") or "")
+            active_sk = site_key_from_url(cur_url)
+
+            # 0c-i. Ordinal click on open search results / video list ('Can you click one first result?', 'click first video')
+            ord_idx = parse_ordinal_result_intent(text)
+            if ord_idx is not None and cur_url:
+                parsed_cur = urllib.parse.urlparse(cur_url)
+                qs = urllib.parse.parse_qs(parsed_cur.query)
+                yt_q = (qs.get("search_query") or [""])[0].strip() if active_sk == "youtube" else ""
+                if yt_q:
+                    yt_items = resolve_youtube_results(yt_q, limit=max(ord_idx, 5))
+                    if len(yt_items) >= ord_idx:
+                        chosen = yt_items[ord_idx - 1]
+                        res = self.run_action(bid, {"action": "navigate", "url": chosen["url"], "new_tab": new_tab, "user_initiated": True})
+                        return {
+                            "answer": f"Playing #{ord_idx} result **{chosen['title']}** on YouTube.",
+                            "open_computer": True,
+                            "bot_computer": res,
+                        }
+                res = self.run_action(bid, {"action": "click", "selector": f"nth_result:{ord_idx}", "text": f"result #{ord_idx}", "user_initiated": True})
+                return {
+                    "answer": f"Opened result #{ord_idx} in `{bid}`'s live browser.",
+                    "open_computer": True,
+                    "bot_computer": res,
+                }
+
+            # 0c-ii. Direct YouTube video playback ('play ordinary music on YouTube', 'Play, Ordinary Music')
+            yt_play = parse_youtube_play_intent(text, active_site=active_sk)
+            if yt_play:
+                song, p_new_tab = yt_play
+                yt_items = resolve_youtube_results(song, limit=5)
+                if yt_items:
+                    chosen = yt_items[0]
+                    res = self.run_action(bid, {"action": "navigate", "url": chosen["url"], "new_tab": p_new_tab, "user_initiated": True})
+                    tab_note = " in a new tab" if p_new_tab else ""
+                    return {
+                        "answer": f"Playing **{chosen['title']}** on YouTube{tab_note}.",
+                        "open_computer": True,
+                        "bot_computer": res,
+                    }
+                s_url = build_site_search_url("youtube", song)
+                res = self.run_action(bid, {"action": "navigate", "url": s_url, "new_tab": p_new_tab, "user_initiated": True})
+                return {
+                    "answer": f"Opened YouTube results for **{song}**.",
+                    "open_computer": True,
+                    "bot_computer": res,
+                }
+
+            # 0c-iii. Named-site & contextual search ('in YouTube, search ordinary music', 'on this, search lofi beats')
             ctx_search = parse_contextual_or_site_search(text, active_site=active_sk)
             if ctx_search:
                 s_url, sk, q, s_new_tab = ctx_search
@@ -1094,6 +1370,21 @@ class BotComputerManager:
                     "open_computer": True,
                     "bot_computer": res,
                 }
+
+            # 0c-iv. Bare 'Search <query>' while Live Browser is open on a searchable site
+            if browser_open and not wants_save:
+                m_bare_s = re.fullmatch(r"(?:search(?:\s+for)?|look\s+up|find)\s+(.+)", core_text, re.I)
+                if m_bare_s:
+                    q_bare = m_bare_s.group(1).strip(" \"'`,.;:!?")
+                    if q_bare and not re.search(r"\b(?:memory|obsidian|vault|files?|folder|downloads|documents|desktop)\b", q_bare, re.I):
+                        sk_use = active_sk if active_sk in ("youtube", "google", "github", "wikipedia", "reddit", "amazon", "gmail", "drive", "canva") else "google"
+                        s_url = build_site_search_url(sk_use, q_bare)
+                        res = self.run_action(bid, {"action": "navigate", "url": s_url, "new_tab": new_tab, "user_initiated": True})
+                        return {
+                            "answer": f"Searching **{q_bare}** on **{sk_use.title()}**{' in a new tab' if new_tab else ''}.",
+                            "open_computer": True,
+                            "bot_computer": res,
+                        }
 
         # 1. Save currently open browser page info
         m_save_cur = re.match(

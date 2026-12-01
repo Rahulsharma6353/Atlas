@@ -103,9 +103,22 @@ MODEL = os.environ.get("ATLAS_GPT_MODEL", "gpt-6-sol")
 CHROME = Path(r"C:\Program Files\Google\Chrome\Application\chrome.exe")
 CHROME_STATE = Path(os.environ.get("LOCALAPPDATA", "")) / "Google" / "Chrome" / "User Data" / "Local State"
 def action_finished(task):
-    outcome = task.get("state", "failed") + ": " + task.get("result", "")
-    record_activity("completed" if task.get("state") == "completed" else "error", task.get("request", ""), outcome)
-    if task.get("source") == "voice" and task.get("state") in ("completed", "failed", "stopped"):
+    state = task.get("state", "failed")
+    raw_res = str(task.get("result", "") or "").strip()
+    outcome = state + ": " + raw_res
+    record_activity("completed" if state == "completed" else "error", task.get("request", ""), outcome)
+    if state in ("completed", "failed", "stopped") and task.get("source") in ("chat", "voice", "companion"):
+        clean_summary = raw_res.split(" | ")[0].strip() if state == "completed" else raw_res
+        human_msg = (
+            f"Task finished: {clean_summary}."
+            if state == "completed"
+            else (f"Task stopped." if state == "stopped" else f"Task could not complete: {clean_summary}")
+        )
+        try:
+            chat_sync_record("task", "", human_msg, {"has_task": True})
+        except Exception:
+            pass
+    if task.get("source") == "voice" and state in ("completed", "failed", "stopped"):
         threading.Thread(target=lambda: speak("Task " + outcome, voice_control()), daemon=True).start()
 
 
@@ -327,6 +340,7 @@ def repair_running():
 
 
 _LAST_BROWSER_SESSION = {"url": "", "site": "", "ts": 0.0}
+_LAST_SEARCH_RESULTS = {"site": "", "query": "", "items": [], "ts": 0.0}
 
 
 def active_external_browser_site() -> str:
@@ -349,13 +363,44 @@ def browser_intent(message):
     import bot_computer
     raw_cleaned = clean_command(message)
     new_tab = bot_computer.wants_new_tab(raw_cleaned)
-    cleaned = bot_computer.strip_new_tab_phrase(raw_cleaned)
+    cleaned = bot_computer.strip_new_tab_phrase(raw_cleaned).strip(" ,.;:!?")
 
-    ctx_s = bot_computer.parse_contextual_or_site_search(raw_cleaned, active_site=active_external_browser_site())
+    active_site = active_external_browser_site()
+    yt_play = bot_computer.parse_youtube_play_intent(raw_cleaned, active_site=active_site)
+    if yt_play:
+        song, p_new_tab = yt_play
+        u = "https://www.youtube.com/results?" + urllib.parse.urlencode({"search_query": song})
+        return {
+            "url": u,
+            "site": "youtube",
+            "query": song,
+            "new_tab": p_new_tab,
+            "contextual": False,
+            "autoplay_youtube": True,
+        }
+
+    ctx_s = bot_computer.parse_contextual_or_site_search(raw_cleaned, active_site=active_site)
     if ctx_s:
         s_url, sk, q, s_new_tab = ctx_s
         is_ctx = bool(re.search(r"\b(?:on\s+this|in\s+this|search\s+here|\bhere$|ispe|yahin)\b", cleaned, re.I))
         return {"url": s_url, "site": sk, "query": q, "new_tab": s_new_tab, "contextual": is_ctx}
+
+    # Bare "Search <query>" when the user just opened a browser tab or has a browser window open in foreground
+    bare_search = re.fullmatch(r"search\s+(?!memory\b|for\b|web\b|on\s+google\b|in\s+google\b|youtube\b)(.+)", cleaned, re.I)
+    if bare_search:
+        q_bare = bare_search.group(1).strip(" \"'`,.;:!?")
+        if q_bare and not re.search(r"\b(?:obsidian|vault|memory|memories|files?|folders?|downloads|documents|desktop)\b", q_bare, re.I):
+            has_recent_or_open = (time.time() - _LAST_BROWSER_SESSION["ts"]) < 1800
+            if not has_recent_or_open:
+                try:
+                    import pc_control
+                    has_recent_or_open = bool(pc_control.get_open_browser_windows())
+                except Exception:
+                    has_recent_or_open = False
+            if has_recent_or_open:
+                sk_bare = active_site or "google"
+                u_bare = bot_computer.build_site_search_url(sk_bare, q_bare)
+                return {"url": u_bare, "site": sk_bare, "query": q_bare, "new_tab": new_tab, "contextual": True}
 
     if re.fullmatch(r"canva\s+ki\s+(?:website|site)\s+(?:open\s+karo|kholo)", cleaned, re.I):
         return {"url": "https://www.canva.com/", "site": "canva", "query": "", "new_tab": new_tab, "contextual": False}
@@ -449,8 +494,16 @@ def clean_command(message):
         cleaned,
         flags=re.I,
     )
-    cleaned = re.sub(r"^(?:please|kindly)\s+", "", cleaned, flags=re.I).strip()
+    cleaned = re.sub(r"^(?:please|kindly)[\s,:-]+", "", cleaned, flags=re.I).strip()
     cleaned = re.sub(r"\s+(?:please|for\s+me)\s*([.!?]*)$", r"\1", cleaned, flags=re.I)
+    if cleaned and cleaned[0] not in ('"', "'", "`"):
+        cleaned = re.sub(
+            r"^(open|launch|start|visit|go\s+to|browse(?:\s+to)?|play|search(?:\s+for)?|look\s+up|find|click|tap|select|choose)\s*[,;:]+\s*",
+            r"\1 ",
+            cleaned,
+            flags=re.I,
+        )
+        cleaned = re.sub(r",+\s*$", "", cleaned).strip()
     return re.sub(r"^oem\s+", "open ", cleaned, flags=re.I)
 
 
@@ -460,6 +513,21 @@ def quick_action(message):
     intent = browser_intent(browser_message)
     if intent:
         site = intent["url"]
+        query = str(intent.get("query") or "").strip()
+        if intent.get("autoplay_youtube") and query:
+            yt_items = bot_computer.resolve_youtube_results(query, limit=5)
+            if yt_items:
+                _LAST_SEARCH_RESULTS.update(site="youtube", query=query, items=yt_items, ts=time.time())
+                site = yt_items[0]["url"]
+                BROWSER_ACTIONS._check_site(site)
+                profile = launch_browser(
+                    site,
+                    selected["id"] if selected else None,
+                    new_tab=bool(intent.get("new_tab")),
+                    site_hint="youtube",
+                    allow_any_open_tab=True,
+                )
+                return f'Playing "{yt_items[0]["title"]}" on YouTube (Chrome profile {profile}).', "browser"
         BROWSER_ACTIONS._check_site(site)
         profile = launch_browser(
             site,
@@ -468,10 +536,17 @@ def quick_action(message):
             site_hint=str(intent.get("site") or ""),
             allow_any_open_tab=bool(intent.get("contextual")),
         )
-        if re.search(r"\b(?:youtube\s+and\s+play|play\s+.+\s+(?:on|in)\s+youtube|in\s+youtube[\s,]+play|youtube\s+(?:pe|par|mein)\s+.+\s+(?:chalao|baja\s*do|play\s+karo))\b", browser_message, re.I):
-            return "Opened YouTube search results using Chrome profile " + profile + ". Choose a result to start playback.", "browser"
-        if intent.get("query"):
-            return f"Searching '{intent['query']}' on {intent['site'].title()} using Chrome profile {profile}.", "browser"
+        if intent.get("site") == "youtube" and query:
+            try:
+                yt_items = bot_computer.resolve_youtube_results(query, limit=5)
+                if yt_items:
+                    _LAST_SEARCH_RESULTS.update(site="youtube", query=query, items=yt_items, ts=time.time())
+            except Exception:
+                pass
+        if intent.get("autoplay_youtube"):
+            return f"Opened YouTube results for '{query}' using Chrome profile {profile} (direct video lookup was offline).", "browser"
+        if query:
+            return f"Searching '{query}' on {intent['site'].title()} using Chrome profile {profile}.", "browser"
         return "Opened " + urllib.parse.urlparse(site).netloc + " using Chrome profile " + profile + ".", "browser"
     cleaned = bot_computer.strip_new_tab_phrase(clean_command(browser_message)).rstrip(".!?").lower()
     if re.fullmatch(r"(?:(?:open|launch|start)\s+(?:chrome|browser)|(?:chrome|browser)\s+(?:open\s+karo|kholo|chalu\s+karo|start\s+karo))", cleaned):
@@ -1116,7 +1191,9 @@ def local_response(message, routing, source="chat"):
         indexed = refresh_vault(VAULT, VAULT_INDEX)
         return (f"I can search {indexed['indexed']} Obsidian notes, including {indexed['staging']} staging notes. "
                 f"Index errors: {indexed['errors']}."), "memory"
-    if re.fullmatch(r"(?:hello|hi|hey|are you there|can you hear me|can you listen(?: to me)?|are you listening|kya haal hai|kaise ho|kya tum.*sun rahe ho)", lower):
+    if re.fullmatch(r"(?:hello|hi|hey|are you there|(?:can|did|do) you hear me|can you listen(?: to me)?|are you listening|kya haal hai|kaise ho|kya tum.*sun rahe ho)", lower):
+        if "hear" in lower or "listen" in lower or "sun rahe" in lower:
+            return "Yes, I can hear you. Atlas is here and listening.", "local"
         return "Atlas is here and listening.", "local"
     if re.fullmatch(r"(?:what time is it|what's the time|tell me the time|current time|time kya hua hai|abhi kitne baje hain)", lower):
         return "It is " + datetime.now().strftime("%I:%M %p").lstrip("0") + ".", "local"
@@ -1432,6 +1509,82 @@ def local_response(message, routing, source="chat"):
             "take_control": bool(bc_res.get("take_control")),
             "bot_computer": bc_res.get("bot_computer"),
         }
+
+    # Ordinal search-result / video clicks in the user's open desktop browser ("Can you click one first result?", "can you click one first video?")
+    ord_idx = bot_computer.parse_ordinal_result_intent(command)
+    if ord_idx is not None:
+        if not read_json_file(SETTINGS_FILE, {}).get("system_control_enabled", True):
+            raise RuntimeError("System control is off in Atlas Settings")
+        import pc_control
+        ctx = pc_control.extract_browser_search_context()
+        cache_fresh = (time.time() - _LAST_SEARCH_RESULTS["ts"]) < 1800
+        yt_query = ""
+        if ctx and ctx.get("site") == "youtube" and ctx.get("query"):
+            yt_query = str(ctx["query"])
+        elif cache_fresh and _LAST_SEARCH_RESULTS["site"] == "youtube" and _LAST_SEARCH_RESULTS["query"]:
+            yt_query = str(_LAST_SEARCH_RESULTS["query"])
+        if yt_query:
+            yt_items = (
+                list(_LAST_SEARCH_RESULTS["items"])
+                if cache_fresh and _LAST_SEARCH_RESULTS["query"].casefold() == yt_query.casefold() and _LAST_SEARCH_RESULTS["items"]
+                else bot_computer.resolve_youtube_results(yt_query, limit=max(ord_idx, 5))
+            )
+            if yt_items:
+                chosen = yt_items[min(ord_idx - 1, len(yt_items) - 1)]
+                BROWSER_ACTIONS._check_site(chosen["url"])
+                prof = launch_browser(
+                    chosen["url"],
+                    new_tab=bot_computer.wants_new_tab(message),
+                    site_hint="youtube",
+                    allow_any_open_tab=True,
+                )
+                return f'Playing #{ord_idx} result "{chosen["title"]}" on YouTube (Chrome profile {prof}).', "browser"
+        if ctx and ctx.get("hwnd"):
+            ok_click, clicked_lbl = pc_control.click_nth_browser_result_uia(ctx["hwnd"], ctx["pid"], index=ord_idx)
+            if ok_click:
+                return f'Clicked #{ord_idx} result "{clicked_lbl}" in your open browser.', "browser"
+        return (
+            "No open search results or video list was detected in your browser. "
+            "Say 'play <song name> on YouTube' or open a search page first.",
+            "browser",
+        )
+
+    # Contextual "play that music" / "played that music" / "play the song" — verify real playback or play pending search!
+    if re.fullmatch(r"(?:play|played|start|resume)\s+(?:that|the|this)\s+(?:music|song|video|track|audio)", lower):
+        if not read_json_file(SETTINGS_FILE, {}).get("system_control_enabled", True):
+            raise RuntimeError("System control is off in Atlas Settings")
+        import pc_control
+        ctx = pc_control.extract_browser_search_context()
+        cache_fresh = (time.time() - _LAST_SEARCH_RESULTS["ts"]) < 1800
+        yt_query = ""
+        if cache_fresh and _LAST_SEARCH_RESULTS["site"] == "youtube" and _LAST_SEARCH_RESULTS["query"]:
+            yt_query = str(_LAST_SEARCH_RESULTS["query"])
+        elif ctx and ctx.get("site") == "youtube" and ctx.get("query"):
+            yt_query = str(ctx["query"])
+        if yt_query and not ("watch?v=" in str(_LAST_BROWSER_SESSION.get("url") or "") and (time.time() - _LAST_BROWSER_SESSION["ts"]) < 120):
+            yt_items = (
+                list(_LAST_SEARCH_RESULTS["items"])
+                if cache_fresh and _LAST_SEARCH_RESULTS["items"]
+                else bot_computer.resolve_youtube_results(yt_query, limit=5)
+            )
+            if yt_items:
+                chosen = yt_items[0]
+                BROWSER_ACTIONS._check_site(chosen["url"])
+                prof = launch_browser(chosen["url"], new_tab=False, site_hint="youtube", allow_any_open_tab=True)
+                return f'Playing "{chosen["title"]}" on YouTube (Chrome profile {prof}).', "browser"
+        open_wins = [w["title"].lower() for w in pc_control.list_open_windows()]
+        has_media_win = any(
+            any(tok in t for tok in ("youtube", "spotify", "vlc", "media player", "music", "soundcloud"))
+            for t in open_wins
+        )
+        if has_media_win:
+            pc_control.system_media_action("play_pause")
+            time.sleep(0.2)
+            audio_st = device_audio_status(start_if_needed=False)
+            if audio_st.get("active"):
+                return "Playback is active on your media player.", "pc"
+            return "Toggled Play/Pause on your open media window.", "pc"
+        return "No active music or YouTube video is loaded right now. Say 'play <song name> on YouTube' to start playback.", "pc"
 
     # Natural-language app connection ("connect Gmail", "sign in to GitHub") using open desktop browser if available
     conn_app = bot_computer.parse_connect_app_intent(command)
@@ -1842,8 +1995,9 @@ def normalize_shortcut_trigger(text):
 
 
 _SELF_CHANGE = re.compile(
-    r"\b(?:modify|edit|change|update|fix|rewrite)\b.{0,160}\b(?:your|her|herself|yourself|atlas)\b.{0,80}\b(?:code|source|files?|feature|settings)\b"
-    r"|\b(?:modify|edit|change|update|fix|rewrite)\b.{0,160}\b(?:code|source|files?)\b.{0,80}\b(?:your|her|herself|yourself|atlas)\b",
+    r"\b(?:modify|edit|change|update|fix|rewrite)\b.{0,160}\b(?:your|her|herself|yourself|atlas)\b.{0,80}\b(?:code|source|files?|feature|settings|dashboard|ui)\b"
+    r"|\b(?:modify|edit|change|update|fix|rewrite)\b.{0,160}\b(?:code|source|files?)\b.{0,80}\b(?:your|her|herself|yourself|atlas)\b"
+    r"|\b(?:when\s+we\s+click\s+(?:on\s+|one\s+)?(?:the\s+)?(?:plus|\+)\s+icon|in\s+(?:atlas\s+)?(?:sidebar|vault\s+explorer|plus\s+menu|dashboard))\b.{0,140}\b(?:make\s+it|change|fix|remove|shorten|clean)\b",
     re.I | re.S)
 
 
@@ -2568,14 +2722,15 @@ def make_llm_plan(message, conversation=None, *, prompt=None, parser=None, bot_c
         parser = lambda value: parse_bot_plan(value, set())
     parsed = parser(raw)
     try:
-        import llm_finetuner
-        bid = bot_context['id'] if isinstance(bot_context, dict) and bot_context.get('id') else 'atlas'
-        proc = 'voice' if lane == 'voice' else 'chat_plan'
-        llm_finetuner.record_training_example(
-            DATA, ATLAS, process=proc, user_text=message,
-            assistant_text=str(parsed.get('answer') or ''), bot_id=bid,
-            plan_json=parsed, vault_path=VAULT,
-        )
+        # Only record validated tool/task plans here; never bake unverified LLM reply text back into the model.
+        if isinstance(parsed, dict) and parsed.get('kind') == 'task' and (parsed.get('command') or parsed.get('steps')):
+            import llm_finetuner
+            bid = bot_context['id'] if isinstance(bot_context, dict) and bot_context.get('id') else 'atlas'
+            llm_finetuner.record_training_example(
+                DATA, ATLAS, process='chat_plan', user_text=message,
+                assistant_text=str(parsed.get('answer') or ''), bot_id=bid,
+                plan_json=parsed, vault_path=VAULT,
+            )
     except Exception:
         pass
     return parsed
@@ -2898,6 +3053,18 @@ def chat(message, provider="atlas", source="chat", conversation=None):
                 return {"answer": ans_t, "notes": [], "routing": {"engine": "llm-tool", "action": kind_t},
                         "elapsed_ms": round((time.perf_counter() - started) * 1000)}
         from bot_execution import execute_plan
+        if (
+            not decision.deterministic
+            and plan.get('kind') == 'reply'
+            and re.search(
+                r"\b(?:music\s+is\s+playing\s+now|now\s+playing\s+on\s+youtube|working\s+on\s+it\s+with\s+(?:core|atlas|jev|laya)|"
+                r"i\s+(?:have\s+|just\s+)?(?:clicked|opened|updated|modified|deleted)\s+the\s+|"
+                r"i\s+will\s+make\s+the\s+.+?\s+(?:short|clean|structured))\b",
+                str(plan.get('answer') or ''),
+                re.I,
+            )
+        ):
+            plan = dict(plan, answer=unsupported_action_reply(command))
         with service.coordinator.lock:
             if context['catalog_revision'] != service.store.catalog_revision:
                 raise ValueError('Agent settings changed while planning; retry the message.')

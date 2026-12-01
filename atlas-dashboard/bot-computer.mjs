@@ -579,7 +579,10 @@ export function createBotComputer({ dock, api, post, toast, onAskChat, getCurren
       const sel = String(p.selector || '');
       const txt = String(p.text || '');
       try {
-        if (sel) await wv.executeJavaScript('(() => { const el = document.querySelector(' + JSON.stringify(sel) + '); if (el) el.click(); })()');
+        if (sel.startsWith('nth_result:')) {
+          const nIdx = Math.max(0, (parseInt(sel.split(':')[1], 10) || 1) - 1);
+          await wv.executeJavaScript('(() => { const nodes = [...document.querySelectorAll("ytd-video-renderer a#video-title, a#video-title-link, #search a h3, main a[href], article a[href]")].filter(e => e.offsetParent !== null); const el = nodes[Math.min(' + nIdx + ', Math.max(0, nodes.length - 1))]; if (el) (el.closest("a") || el).click(); })()');
+        } else if (sel) await wv.executeJavaScript('(() => { const el = document.querySelector(' + JSON.stringify(sel) + '); if (el) el.click(); })()');
         else if (txt) await wv.executeJavaScript('(() => { const q = ' + JSON.stringify(txt.toLowerCase()) + '; const el = [...document.querySelectorAll("a,button,[role=button]")].find(e => (e.innerText||"").toLowerCase().includes(q)); if (el) el.click(); })()');
       } catch (_) {}
     } else if (act === 'type') {

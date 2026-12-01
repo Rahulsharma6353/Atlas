@@ -125,6 +125,31 @@ def _write_jsonl(path: Path, rows: list[dict[str, Any]]) -> None:
     tmp.replace(path)
 
 
+_POISONED_OUTPUT_RE = re.compile(
+    r"(?:\[Local Memory\]|Choose a result to start playback|Working on it with (?:Core|Atlas|Jev|Laya)|"
+    r"Music is playing now\.|one-plus icon click results)",
+    re.I,
+)
+
+
+def _is_poisoned_example(user_text: str, assistant_text: str) -> bool:
+    a = str(assistant_text or "").strip()
+    if not a or _POISONED_OUTPUT_RE.search(a):
+        return True
+    try:
+        from request_policy import is_action_request
+        if is_action_request(user_text):
+            try:
+                obj = json.loads(a)
+                if isinstance(obj, dict) and obj.get("kind") == "reply":
+                    return True
+            except Exception:
+                pass
+    except Exception:
+        pass
+    return False
+
+
 def record_training_example(
     data_dir: Path,
     atlas_root: Path,
@@ -141,6 +166,9 @@ def record_training_example(
     u = _scrub(user_text, data_dir)[:2000]
     a = _scrub(assistant_text, data_dir)[:3000]
     if len(u) < 3 or len(a) < 2:
+        return False
+    target_check = json.dumps(plan_json, ensure_ascii=False) if isinstance(plan_json, dict) else a
+    if _is_poisoned_example(u, target_check):
         return False
     bid = re.sub(r"[^a-z0-9-]", "", str(bot_id or "atlas").lower()) or "atlas"
     proc = re.sub(r"[^a-z0-9_-]", "", str(process or "chat").lower()) or "chat"
@@ -249,6 +277,11 @@ def harvest_existing_knowledge(data_dir: Path, atlas_root: Path, vault_path: Pat
             "tools",
             "Open YouTube",
             {"kind": "task", "answer": "Opening YouTube.", "steps": [], "command": "open YouTube", "memory": ""},
+        ),
+        (
+            "tools",
+            "Play ordinary music on YouTube",
+            {"kind": "task", "answer": "Playing ordinary music on YouTube.", "steps": [], "command": "play ordinary music on YouTube", "memory": ""},
         ),
         (
             "memory",
@@ -536,20 +569,23 @@ def _pick_base_model(requested: str | None = None) -> str:
 def _ollama_create_model(model_name: str, base_model: str, system_prompt: str, examples: list[dict[str, Any]]) -> dict[str, Any]:
     """Create/update a specialized Ollama agent model via /api/create (Ollama 0.40+ API)."""
     demo_lines = []
-    for ex in examples[:8]:
+    for ex in examples[:12]:
         msgs = ex.get("messages") or []
         u = next((m.get("content", "") for m in msgs if m.get("role") == "user"), "").replace("\n", " ").strip()
         a = next((m.get("content", "") for m in msgs if m.get("role") == "assistant"), "").replace("\n", " ").strip()
-        if not u or not a:
+        if not u or not a or _is_poisoned_example(u, a):
             continue
         try:
             obj = json.loads(a)
             if not isinstance(obj, dict) or obj.get("kind") not in ("reply", "task", "memory", "image"):
-                raise ValueError()
+                continue
             a_json = json.dumps(obj, ensure_ascii=False)
         except Exception:
-            a_json = json.dumps({"kind": "reply", "answer": a[:260], "steps": [], "command": "", "memory": ""}, ensure_ascii=False)
+            # Never wrap plain-text tool outputs into fake {"kind": "reply"} plans — that teaches the LLM to hallucinate actions!
+            continue
         demo_lines.append(f"User: {u[:180]}\nAtlas: {a_json[:360]}")
+        if len(demo_lines) >= 8:
+            break
 
     full_system = system_prompt
     if demo_lines:
@@ -610,6 +646,17 @@ def train_and_bake(
     for pass_preferred in (True, False):
         for row in reversed(rows):
             if row in curated:
+                continue
+            msgs = row.get("messages") or []
+            u_txt = next((m.get("content", "") for m in msgs if m.get("role") == "user"), "").strip()
+            a_txt = next((m.get("content", "") for m in msgs if m.get("role") == "assistant"), "").strip()
+            if not u_txt or not a_txt or _is_poisoned_example(u_txt, a_txt):
+                continue
+            try:
+                parsed_ex = json.loads(a_txt)
+                if not isinstance(parsed_ex, dict) or parsed_ex.get("kind") not in ("reply", "task", "memory", "image"):
+                    continue
+            except Exception:
                 continue
             proc = str(row.get("process") or "chat")
             if pass_preferred and proc not in preferred_procs:

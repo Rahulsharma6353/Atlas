@@ -838,3 +838,74 @@ def navigate_open_browser_in_place(
         return False, f"In-place navigation failed: {e}"
 
 
+def extract_browser_search_context() -> dict | None:
+    """Inspect open desktop browser windows for an active YouTube or Google search/page context."""
+    wins = get_open_browser_windows()
+    if not wins:
+        return None
+    for w in wins:
+        raw_title = str(w.get("title") or "").strip()
+        cleaned = re.sub(
+            r"\s*[-–—]\s*(?:Google\s+Chrome|Microsoft[\u200b\s]+Edge|Brave|Mozilla\s+Firefox)(?:\s*\(.*\))?\s*$",
+            "",
+            raw_title,
+            flags=re.I,
+        ).strip()
+        cleaned = re.sub(r"^\(\d+\)\s*", "", cleaned).strip()
+        m_yt = re.match(r"^(.+?)\s*[-–—]\s*YouTube$", cleaned, re.I)
+        if m_yt:
+            q = m_yt.group(1).strip()
+            if q and q.lower() != "youtube":
+                return {"hwnd": w["hwnd"], "pid": w["pid"], "site": "youtube", "query": q, "title": raw_title}
+        m_gg = re.match(r"^(.+?)\s*[-–—]\s*Google\s+Search$", cleaned, re.I)
+        if m_gg:
+            q = m_gg.group(1).strip()
+            if q:
+                return {"hwnd": w["hwnd"], "pid": w["pid"], "site": "google", "query": q, "title": raw_title}
+    top = wins[0]
+    return {"hwnd": top["hwnd"], "pid": top["pid"], "site": top.get("site") or "", "query": "", "title": top.get("title") or ""}
+
+
+def click_nth_browser_result_uia(hwnd: int, pid: int, index: int = 1) -> tuple[bool, str]:
+    """Click the Nth visible content hyperlink inside an open desktop browser window via UIA."""
+    import time
+    if not _focus_hwnd_reliable(hwnd, pid):
+        return False, "Could not focus the browser window"
+    try:
+        from pywinauto import Desktop
+        win = Desktop(backend="uia").window(handle=hwnd)
+        win_rect = win.rectangle()
+        content_top = win_rect.top + 150
+        skip_labels = {
+            "skip to main content", "accessibility help", "accessibility feedback",
+            "sign in", "gmail", "images", "videos", "news", "maps", "shopping", "more",
+            "tools", "all", "home", "shorts", "subscriptions", "you", "history",
+        }
+        candidates: list[tuple[int, int, str, object]] = []
+        for link in win.descendants(control_type="Hyperlink")[:140]:
+            try:
+                if not link.is_visible():
+                    continue
+                r = link.rectangle()
+                w = r.right - r.left
+                h = r.bottom - r.top
+                if r.top < content_top or w < 45 or h < 14:
+                    continue
+                lbl = (link.window_text() or "").strip()
+                if len(lbl) < 4 or lbl.casefold() in skip_labels:
+                    continue
+                candidates.append((r.top, r.left, lbl, link))
+            except Exception:
+                continue
+        if not candidates:
+            return False, "No clickable result links were exposed by the browser window"
+        candidates.sort(key=lambda item: (item[0] // 18, item[1]))
+        chosen_idx = max(0, min(len(candidates) - 1, int(index) - 1))
+        _, _, chosen_lbl, chosen_ctrl = candidates[chosen_idx]
+        chosen_ctrl.click_input()
+        time.sleep(0.08)
+        return True, chosen_lbl[:140]
+    except Exception as e:
+        return False, f"Browser UIA click failed: {e}"
+
+

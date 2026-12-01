@@ -8,7 +8,7 @@ from agent_teaching import validate_proposal
 from bot_planner import get_bot, configured_bots, plan_for_bot, parse_bot_plan
 from core_router import TurnDecision, reply, literal_launch, SCREEN_QUESTIONS
 from model_contract import ProviderSnapshot, InferenceUnavailable
-from request_policy import clarification
+from request_policy import clarification, is_action_request, unsupported_action_reply
 
 HELP = ('Core online. Try help, status, list agents, list skills, remember: <text>, '
         'learn: <text>, train: <text>, feed: <data>, search memory: <query>, set instructions: <text>, '
@@ -191,6 +191,8 @@ class CoreRuntime:
         clarify = clarification(message)
         if clarify: return respond(clarify)
         if snapshot.mode == 'local_only':
+            if is_action_request(text):
+                return respond(unsupported_action_reply(text))
             local_ans = _local_memory_answer(bot_id, text)
             return respond(local_ans if local_ans else HELP)
         # The checked human entry point alone supplies this proposal callback.
@@ -203,6 +205,8 @@ class CoreRuntime:
             try:
                 proposal = human_teaching()
             except InferenceUnavailable:
+                if is_action_request(text):
+                    return respond(unsupported_action_reply(text))
                 local_ans = _local_memory_answer(bot_id, text)
                 return respond(local_ans if local_ans else ('The selected model is unavailable. ' + HELP))
             if proposal is not None:
@@ -212,9 +216,13 @@ class CoreRuntime:
                                 cancel=context.get('cancel'), deadline=context.get('deadline'),
                                 skill_summaries=deepcopy(context.get('skill_summaries')))
         except InferenceUnavailable:
+            if is_action_request(text):
+                return respond(unsupported_action_reply(text))
             local_ans = _local_memory_answer(bot_id, text)
             return respond(local_ans if local_ans else ('The selected model is unavailable. ' + HELP))
         except Exception:
+            if is_action_request(text):
+                return respond(unsupported_action_reply(text))
             local_ans = _local_memory_answer(bot_id, text)
             if local_ans:
                 return respond(local_ans)

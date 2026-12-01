@@ -642,6 +642,14 @@ def answer_from_local_memory(data_dir: Path, vault: Path, query: str, bot_id: st
     except Exception:
         pass
 
+    # Never dump static [Local Memory] snippets for imperative action/UI commands ("can you click...", "play...", "open...")
+    try:
+        from request_policy import is_action_request
+        if is_action_request(raw_query):
+            return None
+    except Exception:
+        pass
+
     # 0b. Chat history recall ("what did we talk about", "what was my last question", "recent chat")
     if bot_id == "atlas" and re.search(
         r"\b(?:what\s+did\s+(?:we|i)\s+(?:talk|chat|speak|ask)\s+about|what\s+was\s+my\s+last\s+(?:question|message)|recent\s+chat(?:\s+history)?|our\s+(?:last|previous)\s+(?:chat|conversation))\b",
@@ -676,7 +684,11 @@ def answer_from_local_memory(data_dir: Path, vault: Path, query: str, bot_id: st
         if not _is_ephemeral_or_refusal(item.get("question", key), item.get("answer", "")):
             if bot_id == "atlas" or item.get("bot_id", "atlas") == bot_id:
                 return f"[Local Memory] {item['answer']}"
-    stop_words = {"what", "where", "when", "who", "why", "how", "the", "and", "for", "with", "about", "tell", "can", "you", "please", "atlas", "does", "is", "are"}
+    stop_words = {
+        "what", "where", "when", "who", "why", "how", "the", "and", "for", "with", "about",
+        "tell", "can", "could", "would", "will", "you", "please", "atlas", "does", "is", "are",
+        "one", "first", "second", "third", "click", "open", "play", "result", "results", "this", "that", "from", "have",
+    }
     q_tokens = {w for w in re.findall(r"[a-z0-9]{3,}", key) if w not in stop_words}
     if q_tokens:
         best_score = 0.0
@@ -742,10 +754,15 @@ def answer_from_local_memory(data_dir: Path, vault: Path, query: str, bot_id: st
         if vault and vault.exists():
             from agent_memory import AgentMemory
             am = AgentMemory(vault, data_dir)
-            for hit in am.search(bot_id, raw_query)[:2]:
+            for hit in am.search(bot_id, raw_query)[:4]:
+                hpath = str(hit.get("path", "") or "").replace("\\", "/")
+                if "Task History/" in hpath or "Task Cards/" in hpath:
+                    continue
                 txt = str(hit.get("excerpt") or hit.get("text") or "").strip()
                 if txt:
                     snippets.append(f"• Lesson ({hit.get('path', bot_id)}): {txt[:500]}")
+                    if len(snippets) >= 3:
+                        break
     except Exception:
         pass
 
@@ -753,10 +770,15 @@ def answer_from_local_memory(data_dir: Path, vault: Path, query: str, bot_id: st
     if not snippets and bot_id == "atlas" and vault and vault.exists():
         try:
             from vault_index import search as search_vault
-            for hit in search_vault(vault, data_dir / "vault-index.sqlite3", raw_query, limit=3):
+            for hit in search_vault(vault, data_dir / "vault-index.sqlite3", raw_query, limit=6):
+                hpath = str(hit.get("path", "") or "").replace("\\", "/")
+                if "Task History/" in hpath or "Task Cards/" in hpath:
+                    continue
                 txt = str(hit.get("excerpt") or "").strip()
                 if txt:
                     snippets.append(f"• {hit.get('path', 'Vault Note')}: {txt[:500]}")
+                    if len(snippets) >= 3:
+                        break
         except Exception:
             pass
 

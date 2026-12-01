@@ -46,3 +46,4 @@ jobs:
           test_recovery
           test_reminders
           test_request_policy
+          test_task_and_youtube_routing
