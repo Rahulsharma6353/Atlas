@@ -1048,7 +1048,7 @@ body:not(.panel-open) .bpanel{display:none!important}
 .vv-fixed-banner{display:flex;align-items:center;justify-content:space-between;gap:10px;flex-wrap:wrap;padding:11px 14px;border-radius:12px;border:1px solid #1f5a41;background:#0f261c;margin-bottom:10px}
 .sview{grid-template-columns:206px minmax(0,1fr);max-width:1380px;gap:20px;padding:12px 20px 28px}
 #page-memory.page{max-width:1160px;padding:8px 12px 24px}
-#page-tasks.page{max-width:940px;margin:0 auto;width:100%;padding:20px 24px 32px}
+#page-tasks.page{max-width:1120px;margin:0 auto;width:100%;padding:20px 24px 36px}
 .side-top{padding:2px 4px 4px;gap:4px;min-height:38px}
 .nod-brand{display:inline-flex;align-items:center;gap:10px;text-decoration:none;color:var(--text);padding:4px 6px;border-radius:10px;min-width:0}
 .nod-brand:hover{background:var(--nod-hover)}
@@ -1297,17 +1297,12 @@ body.on-chat .top,.top{background:var(--nod-bg);border-bottom:1px solid var(--no
         </div>
       </section>
 
-      <!-- TASKS (Standalone top-level workspace view — never inside Settings) -->
-      <section class="page" id="page-tasks" data-title="Tasks" data-sub="Active tasks Atlas is running, shared agent tasks, and actions waiting on your approval." hidden>
-        <div class="nod-page-head">
-          <div>
-            <h2>Tasks</h2>
-            <p class="small muted">Active tasks Atlas is running, shared agent tasks, and actions waiting on your approval.</p>
-          </div>
-        </div>
-        <div class="card"><header><div class="ico"><svg class="i"><use href="#i-task"/></svg></div><h2>Current task</h2><span id="taskPill"></span></header><div id="taskBody"></div></div>
+      <!-- TASKS & MISSION CONTROL (Standalone top-level workspace view — never inside Settings) -->
+      <section class="page" id="page-tasks" data-title="Mission Control &amp; Tasks" data-sub="Outcome-based Atlas Missions, Watch &amp; Learn workflows, Durable Jobs, and active tasks." hidden>
+        <div id="missionControlApp"></div>
+        <div class="card"><header><div class="ico"><svg class="i"><use href="#i-task"/></svg></div><h2>Current live PC task</h2><span id="taskPill"></span></header><div id="taskBody"></div></div>
         <div class="card" id="botTaskCard" hidden><header><div class="ico"><svg class="i"><use href="#i-chat"/></svg></div><h2>Shared bot task</h2><span id="botTaskPill"></span></header><div id="botTaskBody"></div></div>
-        <div class="card"><header><div class="ico"><svg class="i"><use href="#i-spark"/></svg></div><h2>Teach by demonstration</h2><span id="demoPill"></span></header><div id="demoBody"></div></div>
+        <div class="card" hidden><header><div class="ico"><svg class="i"><use href="#i-spark"/></svg></div><h2>Teach by demonstration</h2><span id="demoPill"></span></header><div id="demoBody"></div></div>
       </section>
 
       <div class="sview" id="settingsView" hidden>
@@ -1549,6 +1544,16 @@ body.on-chat .top,.top{background:var(--nod-bg);border-bottom:1px solid var(--no
                 <label class="switch"><span class="sr-only">Notification sound</span><input type="checkbox" id="setNotifSound" checked></label>
               </div>
               <div class="nod-pref-row">
+                <div class="nod-pref-txt"><b>Notification priority</b><span>Control which proactive Presence &amp; Mission alerts interrupt you.</span></div>
+                <div class="nod-pref-ctl" style="min-width:190px">
+                  <select class="in" id="setNotifPriority" style="border-radius:999px">
+                    <option value="normal">Normal (All Mission &amp; Presence signals)</option>
+                    <option value="critical">Critical Only (Deadlines &amp; Budget risks)</option>
+                    <option value="silent">Silent (Briefing only)</option>
+                  </select>
+                </div>
+              </div>
+              <div class="nod-pref-row">
                 <div class="nod-pref-txt"><b>Quiet hours</b><span>Mute non-urgent alerts between scheduled hours.</span></div>
                 <div class="nod-pref-ctl">
                   <div id="quietHoursInputs" class="row" style="gap:6px" hidden>
@@ -1562,10 +1567,24 @@ body.on-chat .top,.top{background:var(--nod-bg);border-bottom:1px solid var(--no
             </div>
           </div>
 
-          <!-- 4. Computer Use & Built-in Browser -->
+          <!-- 4. Privacy Mode, Computer Use & Built-in Browser -->
           <div class="nod-sec">
-            <div class="nod-sec-hd"><h3>Computer Use &amp; Built-in Browser</h3></div>
+            <div class="nod-sec-hd"><h3>Privacy Mode, Computer Use &amp; Built-in Browser</h3></div>
             <div class="nod-region">
+              <div class="nod-pref-row">
+                <div class="nod-pref-txt"><b>Data &amp; AI privacy mode</b><span>Explicitly control whether models and screenshots stay 100% local on this PC or may use cloud providers.</span></div>
+                <div class="nod-pref-ctl" style="min-width:230px">
+                  <select class="in" id="setPrivacyMode" style="border-radius:999px">
+                    <option value="local_only">Local-Only (100% On-Device)</option>
+                    <option value="hybrid">Hybrid (Screenshots Local, Cloud Text)</option>
+                    <option value="cloud_enabled">Cloud-Enabled (Multimodal Allowed)</option>
+                  </select>
+                </div>
+              </div>
+              <div class="nod-pref-row">
+                <div class="nod-pref-txt"><b>Allow cloud screenshot sharing</b><span>When off, screenshots never leave this PC even if a cloud model is active.</span></div>
+                <label class="switch"><span class="sr-only">Allow cloud screenshot sharing</span><input type="checkbox" id="setCloudScreen"></label>
+              </div>
               <div class="nod-pref-row">
                 <div class="nod-pref-txt"><b>Launch browser</b><span>Allow Atlas to open websites and interact in the built-in browser or Chrome.</span></div>
                 <label class="switch"><span class="sr-only">Launch browser</span><input type="checkbox" id="setBrowser"></label>
@@ -2893,7 +2912,8 @@ const SETTING_KEYS = ['model', 'teaching_model', 'auto_teaching_enabled', 'auto_
   'screen_access_enabled', 'self_modification_enabled', 'allowed_sites', 'allowed_apps', 'voice_enabled', 'wake_enabled', 'audio_enabled',
   'speech_locale', 'speech_engine', 'whisper_model', 'tts_engine', 'voicebox_profile', 'tts_volume',
   'theme', 'font_scale', 'clock_format', 'open_at_login', 'keep_awake',
-  'notifications_enabled', 'notification_sound', 'quiet_hours_enabled', 'quiet_hours_start', 'quiet_hours_end'];
+  'notifications_enabled', 'notification_sound', 'notification_priority', 'privacy_mode', 'cloud_screen_sharing_enabled',
+  'quiet_hours_enabled', 'quiet_hours_start', 'quiet_hours_end'];
 function currentPayload() {
   const s = S.settings || {}, out = {};
   for (const k of SETTING_KEYS) if (s[k] !== undefined && s[k] !== null) out[k] = s[k];
@@ -2912,6 +2932,7 @@ const FIELD_MAP = {
   theme: ['#setTheme', 'value'], font_scale: ['#setFontScale', 'value'], clock_format: ['#setClockFmt', 'value'],
   open_at_login: ['#setOpenLogin', 'checked'], keep_awake: ['#setKeepAwake', 'checked'],
   notifications_enabled: ['#setNotifOn', 'checked'], notification_sound: ['#setNotifSound', 'checked'],
+  notification_priority: ['#setNotifPriority', 'value'], privacy_mode: ['#setPrivacyMode', 'value'], cloud_screen_sharing_enabled: ['#setCloudScreen', 'checked'],
   quiet_hours_enabled: ['#setQuietOn', 'checked'], quiet_hours_start: ['#setQuietStart', 'value'], quiet_hours_end: ['#setQuietEnd', 'value']
 };
 function parseListTokens(raw) {
@@ -4557,12 +4578,15 @@ function renderChat() {
         h('h2', { text: isCore(tgt) ? (firstName ? `How can I help, ${firstName}?` : 'How can I help?') : `Chat with ${bot.name}` }),
         h('p', { text: isCore(tgt) ? 'Ask a question, speak a voice command, browse live, or run tasks across your connected apps.' : (bot.role || 'Dedicated specialist agent with isolated memory & live browser.') }),
         h('div', { class: 'nod-hero-chips' },
+          isCore(tgt) ? h('button', { class: 'nod-hero-chip', type: 'button', onclick: () => { location.hash = '#tasks'; } }, icon('spark'), h('span', { text: 'Mission Control' })) : null,
           !isRoom(tgt) ? h('button', { class: 'nod-hero-chip', type: 'button', 'data-hero-action': 'computer' }, icon('monitor'), h('span', { text: 'Open Live Browser' })) : null,
           isCore(tgt) ? h('button', { class: 'nod-hero-chip', type: 'button', 'data-hero-prompt': 'Organize my downloads folder' }, icon('task'), h('span', { text: 'Organize Downloads' })) : null,
           isCore(tgt) ? h('button', { class: 'nod-hero-chip', type: 'button', 'data-hero-prompt': 'What do you see on my screen?' }, icon('eye'), h('span', { text: 'Inspect Screen' })) : null,
           isCore(tgt) ? h('button', { class: 'nod-hero-chip', type: 'button', 'data-hero-action': 'today' }, icon('spark'), h('span', { text: 'Daily Briefing' })) : null
-        )
+        ),
+        isCore(tgt) ? h('div', { id: 'nodHeroMissions', hidden: true, style: 'width:100%;display:grid;justify-items:center' }) : null
       ));
+      if (isCore(tgt) && window.__missionControl) setTimeout(() => window.__missionControl.refresh(), 20);
     }
   }
   log.replaceChildren(...nodes);
@@ -6227,7 +6251,7 @@ function route() {
     firstRouted = true;
     if (chat.view === 'chat') $('#chatInput').focus();
   }
-  if (page === 'tasks') { renderTasks(); }
+  if (page === 'tasks') { renderTasks(); if (window.__missionControl) window.__missionControl.refresh(); }
   if (page === 'activity') renderActivity();
   if (page === 'memory') { renderMemory(); restoreMemInputs(); loadMemory(); if (window.__memoryVault) window.__memoryVault.refresh(); }
   if (page === 'voice') { renderVoice(); loadSettings(); loadVoiceProfile(); }
@@ -6747,6 +6771,13 @@ function wire() {
     window.__memoryVault = mod.createMemoryVault({ mount, api, post, toast });
     if (page === 'memory') window.__memoryVault.refresh();
   }).catch(err => { console.error('memory-vault init failed:', err); });
+
+  import('/mission-control.mjs?v=' + _atlasBuildVer).then(mod => {
+    const mount = $('#missionControlApp');
+    if (!mount || !mod || !mod.createMissionControl) return;
+    window.__missionControl = mod.createMissionControl({ mount, api, post, toast });
+    window.__missionControl.refresh();
+  }).catch(err => { console.error('mission-control init failed:', err); });
   // tasks
   $('#page-tasks').addEventListener('click', ev => {
     const t = ev.target.closest('button'); if (!t) return;

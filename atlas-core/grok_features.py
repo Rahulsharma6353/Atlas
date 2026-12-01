@@ -404,22 +404,30 @@ def run_automation(data_dir: Path, auto_id: str, executor=None, event_payload: d
         prompt = f"{prompt}\nWebhook payload: {json.dumps(event_payload, ensure_ascii=False)[:600]}"
 
     started = time.perf_counter()
-    status = "completed"
+    from execution_contract import coerce_result, failed as exec_failed, succeeded as exec_succeeded
     try:
         if callable(executor):
-            output = str(executor(bot_id, prompt) or "Completed.")
+            raw_res = executor(bot_id, prompt)
+            exec_res = coerce_result(raw_res, elapsed_ms=round((time.perf_counter() - started) * 1000))
         else:
-            output = f"[{bot_id}] Executed automation prompt: {prompt}"
+            exec_res = exec_failed("No automation executor configured", retryable=True)
     except Exception as exc:
-        status = "failed"
-        output = f"Error: {exc}"
+        exec_res = exec_failed(str(exc), retryable=True, elapsed_ms=round((time.perf_counter() - started) * 1000))
+
+    status = exec_res.status
+    output = exec_res.output or (exec_res.error or "")
 
     now = int(time.time())
     run_entry = {
-        "id": f"run-{now * 1000}",
+        "id": exec_res.task_id or f"run-{now * 1000}",
         "at": now,
         "status": status,
-        "elapsed_ms": round((time.perf_counter() - started) * 1000),
+        "verified": exec_res.verified,
+        "steps_completed": exec_res.steps_completed,
+        "steps_total": exec_res.steps_total,
+        "error": exec_res.error,
+        "retryable": exec_res.retryable,
+        "elapsed_ms": exec_res.elapsed_ms or round((time.perf_counter() - started) * 1000),
         "output": output[:1500],
     }
     with _LOCK:

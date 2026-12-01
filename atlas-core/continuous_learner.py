@@ -346,6 +346,13 @@ class ContinuousLearner:
                         break
                     time.sleep(1)
 
+            # Also run Night Shift research across active Atlas Missions
+            try:
+                from mission_engine import MissionEngine
+                MissionEngine.instance(self.data_path, self.vault_path).run_night_shift()
+            except Exception:
+                pass
+
             # If completed curriculum, sleep 30 seconds before repeating or checking updates
             for _ in range(30):
                 if self._stop_event.is_set():

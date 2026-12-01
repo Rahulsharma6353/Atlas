@@ -919,20 +919,102 @@ def save_recorded_macro(data_dir: Path, name: str, steps: list[dict] | None = No
     return macro
 
 
-def replay_macro(data_dir: Path, name_or_id: str) -> dict:
+def update_macro(data_dir: Path, macro_id: str, payload: dict) -> dict:
+    """Watch & Learn: edit name, description, parameters, or step sequence of a recorded desktop workflow."""
+    existing = list_macros(data_dir)
+    target = next((m for m in existing if m.get("id") == macro_id), None)
+    if not target:
+        raise ValueError(f"Workflow '{macro_id}' not found")
+    if "name" in payload and str(payload["name"]).strip():
+        target["name"] = " ".join(str(payload["name"]).split())[:80]
+    if "description" in payload:
+        target["description"] = str(payload.get("description") or "").strip()[:400]
+    if "steps" in payload and isinstance(payload["steps"], list):
+        cleaned_steps = []
+        for st in payload["steps"][:40]:
+            if isinstance(st, dict) and st.get("action"):
+                cleaned_steps.append(st)
+        if not cleaned_steps:
+            raise ValueError("Workflow must keep at least one valid step")
+        target["steps"] = cleaned_steps
+    target["updated_at"] = int(time.time())
+    p = _macros_file(data_dir)
+    p.parent.mkdir(parents=True, exist_ok=True)
+    tmp = p.with_suffix(".tmp")
+    tmp.write_text(json.dumps(existing, indent=2, ensure_ascii=False), encoding="utf-8")
+    tmp.replace(p)
+    return target
+
+
+def delete_macro(data_dir: Path, macro_id: str) -> list[dict]:
+    existing = [m for m in list_macros(data_dir) if m.get("id") != macro_id]
+    p = _macros_file(data_dir)
+    p.parent.mkdir(parents=True, exist_ok=True)
+    tmp = p.with_suffix(".tmp")
+    tmp.write_text(json.dumps(existing, indent=2, ensure_ascii=False), encoding="utf-8")
+    tmp.replace(p)
+    return existing
+
+
+def replay_macro(data_dir: Path, name_or_id: str, *, approved: bool = False) -> dict:
+    """Replay a Watch & Learn workflow and return a verified ExecutionResult (never ok: True when a step fails)."""
+    from execution_contract import ExecutionResult
+    from permission_engine import PermissionEngine
+
     q = str(name_or_id or "").strip().lower()
     macros = list_macros(data_dir)
     match = next((m for m in macros if m["id"] == q or m["name"].lower() == q or q in m["name"].lower()), None)
     if not match:
-        raise ValueError(f"Desktop macro '{name_or_id}' not found")
+        raise ValueError(f"Desktop workflow '{name_or_id}' not found")
+
+    pe = PermissionEngine.instance(data_dir)
+    gate = pe.evaluate_action(actor="atlas", category="macro", action="replay_workflow", target=match["name"], approved=approved)
+    steps = list(match.get("steps") or [])
+    total = len(steps)
+    if not gate["allowed"]:
+        res = ExecutionResult(
+            status="blocked",
+            verified=False,
+            steps_completed=0,
+            steps_total=total,
+            error=gate["reason"],
+            retryable=False,
+            output=gate["reason"],
+        ).to_dict()
+        res["macro"] = match["name"]
+        res["results"] = []
+        return res
+
     results = []
-    for st in match.get("steps") or []:
-        out = execute_pc_step(st, approved=False)
-        results.append(out.get("message", ""))
+    completed = 0
+    failed_err = None
+    started = time.perf_counter()
+    for idx, st in enumerate(steps):
+        out = execute_pc_step(st, approved=approved)
+        msg = str(out.get("message") or "")
+        results.append(msg)
         if not out.get("ok"):
+            failed_err = msg or f"Step {idx + 1} ({st.get('action', 'step')}) failed"
             break
-        time.sleep(0.35)
-    return {"ok": True, "macro": match["name"], "results": results}
+        completed += 1
+        time.sleep(0.25)
+
+    elapsed = round((time.perf_counter() - started) * 1000)
+    all_ok = (failed_err is None and completed == total and total > 0)
+    exec_res = ExecutionResult(
+        status="completed" if all_ok else ("partial" if completed > 0 else "failed"),
+        verified=all_ok,
+        steps_completed=completed,
+        steps_total=total,
+        error=failed_err if not all_ok else None,
+        retryable=not all_ok,
+        output="; ".join(r for r in results if r) or (match["name"] + (" completed." if all_ok else " failed.")),
+        evidence={"workflow_id": match["id"], "workflow_name": match["name"], "step_messages": results},
+        elapsed_ms=elapsed,
+    ).to_dict()
+    exec_res["macro"] = match["name"]
+    exec_res["results"] = results
+    return exec_res
 
 
 # =====================================================================

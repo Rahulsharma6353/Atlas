@@ -1,6 +1,11 @@
-# Atlas — Personal AI Desktop OS & Autonomous PC Operator
+# Atlas — The AI That Learns How You Work
 
-Atlas is a local-first **AI Desktop Operating System** for Windows combining multi-agent chat, isolated live browser workspaces, autonomous PC/screen vision, real-time Connected Apps session tracking, a **Supermemory Living Knowledge Graph** + portable Obsidian Vault, and an offline **Multi-Speaker Voice Vault** with locked response synthesis.
+> **Your computer. Your memory. Your models. Your intelligence.**
+
+Atlas is a local-first, model-independent **AI Desktop Operator** for Windows built around three signature capabilities:
+1. **Atlas Missions (`atlas-core/mission_engine.py` + `mission-control.mjs`):** Outcome-based Mission Control with measurable targets, milestones, approved tools, resource budgets, verified `ExecutionResult` tracking, automatic outbound draft approval queuing, **Atlas Presence** signals, and **Night Shift** overnight research.
+2. **Watch & Learn (`atlas-core/computer_use.py`):** Demonstrate a desktop workflow once, edit individual steps cleanly in the visual workflow editor, and replay with verified step-by-step completion.
+3. **Portable Living Memory (`supermemory_engine.py` + `memory-vault/`):** Model-independent knowledge graph and plain-Markdown Obsidian vault that stays 100% yours whether you run local Ollama (`atlas-agent:latest`) or connected cloud models under explicit **Local-Only / Hybrid / Cloud-Enabled** privacy controls.
 
 ---
 

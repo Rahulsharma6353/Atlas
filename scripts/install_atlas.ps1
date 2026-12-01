@@ -69,7 +69,7 @@ Atlas includes a built-in **Supermemory Living Knowledge Graph** and portable **
 
 Write-Host "==> [3/8] Installing Python packages (Whisper, WeSpeaker ONNX, HuggingFace Hub, Vision)..." -ForegroundColor Cyan
 python -m pip install --upgrade pip --quiet
-python -m pip install numpy onnxruntime faster-whisper huggingface_hub av pillow psutil requests --quiet
+python -m pip install numpy onnxruntime faster-whisper huggingface_hub av pillow psutil requests pywin32 pywinauto --quiet
 
 Write-Host "==> [4/8] Initializing pre-trained Atlas Voice Profiles & Speaker Encoder..." -ForegroundColor Cyan
 $onnxPath = "$AtlasRoot\models\voice-profile\speaker-encoder.onnx"

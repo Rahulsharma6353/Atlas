@@ -1,4 +1,4 @@
-name: Validate Atlas repository
+name: Validate & Test Atlas Desktop OS
 
 on:
   push:
@@ -9,11 +9,40 @@ permissions:
 
 jobs:
   validate:
+    name: Security, Registry & Zero-Personal-Data Policy
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5
         with:
           python-version: "3.12"
-      - name: Validate agent registry and data policy
+      - name: Validate agent registry and zero-personal-data policy
         run: python scripts/validate_repo.py
+      - name: Run repository validator unit tests
+        run: python -m unittest discover -s tests
+
+  windows-integration-tests:
+    name: Windows Core & Mission Integration Suite
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Install lightweight runtime test dependencies
+        run: python -m pip install --upgrade pip numpy pillow psutil requests pywin32 pywinauto
+      - name: Run Atlas Core, Permission, Scheduler, Memory & Mission tests
+        working-directory: atlas-core
+        run: >
+          python -m unittest -v
+          test_missions_and_reliability
+          test_api_security
+          test_command_bypass
+          test_command_runner
+          test_permission_ask
+          test_group_chat
+          test_supermemory
+          test_oauth_apps
+          test_recovery
+          test_reminders
+          test_request_policy

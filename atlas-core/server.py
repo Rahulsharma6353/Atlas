@@ -650,6 +650,9 @@ def public_settings():
             "quiet_hours_end": str(settings.get("quiet_hours_end", "07:00") or "07:00")[:5],
             "custom_apps": settings.get("custom_apps", []) if isinstance(settings.get("custom_apps"), list) else [],
             "owner_name": str(settings.get("owner_name") or "").strip()[:60],
+            "privacy_mode": settings.get("privacy_mode", "hybrid") if settings.get("privacy_mode") in ("local_only", "hybrid", "cloud_enabled") else "hybrid",
+            "cloud_screen_sharing_enabled": bool(settings.get("cloud_screen_sharing_enabled", False)),
+            "notification_priority": str(settings.get("notification_priority") or "normal").lower(),
             "browser_profiles": browser_profiles(), "oauth_connected": codex_auth()[1]}
 
 
@@ -707,11 +710,23 @@ def save_settings(payload):
         if not isinstance(payload["browser_launch_enabled"], bool):
             raise ValueError("Browser launching must be on or off")
         settings["browser_launch_enabled"] = payload["browser_launch_enabled"]
-    for key in ("system_control_enabled", "screen_access_enabled", "self_modification_enabled", "auto_teaching_enabled", "auto_model_switch", "antigravity_link_enabled", "notifications_enabled", "notification_sound", "quiet_hours_enabled"):
+    for key in ("system_control_enabled", "screen_access_enabled", "self_modification_enabled", "auto_teaching_enabled", "auto_model_switch", "antigravity_link_enabled", "notifications_enabled", "notification_sound", "quiet_hours_enabled", "cloud_screen_sharing_enabled"):
         if key in payload:
             if not isinstance(payload[key], bool):
                 raise ValueError(key + " must be on or off")
             settings[key] = payload[key]
+    if "privacy_mode" in payload:
+        pm = str(payload["privacy_mode"]).strip().lower()
+        if pm not in ("local_only", "hybrid", "cloud_enabled"):
+            raise ValueError("Choose Local-Only, Hybrid, or Cloud-Enabled privacy mode")
+        settings["privacy_mode"] = pm
+        if pm == "local_only":
+            settings["cloud_screen_sharing_enabled"] = False
+    if "notification_priority" in payload:
+        np_val = str(payload["notification_priority"]).strip().lower()
+        if np_val not in ("critical", "normal", "silent"):
+            raise ValueError("Choose Critical, Normal, or Silent notification priority")
+        settings["notification_priority"] = np_val
     if "theme" in payload:
         val = str(payload["theme"]).strip().lower()
         if val not in ("dark", "light", "system"):
@@ -2460,8 +2475,30 @@ def model_images_requested(message):
 
 
 def complete_with_screen(purpose, system, state, snapshot, *, cancel=None, deadline=None):
-    screen = (read_json_file(SETTINGS_FILE, {}).get('screen_access_enabled', True)
-              and model_images_requested(state['request']))
+    from permission_engine import PermissionEngine, detect_prompt_injection
+    settings = read_json_file(SETTINGS_FILE, {})
+    pe = PermissionEngine.instance(DATA)
+    prov_name = getattr(snapshot, 'provider', 'ollama')
+
+    # Enforce Local-Only privacy gate before touching cloud providers
+    ok_call, call_reason = pe.can_send_to_provider(prov_name, include_screen=False, settings=settings)
+    if not ok_call:
+        raise RuntimeError(call_reason)
+
+    want_screen = bool(settings.get('screen_access_enabled', True) and model_images_requested(state['request']))
+    allow_screen, _ = pe.can_send_to_provider(prov_name, include_screen=True, settings=settings)
+    screen = want_screen and allow_screen
+
+    # Sanitize untrusted screen/browser observations against prompt injection
+    if isinstance(state, dict) and isinstance(state.get('observations'), dict):
+        cleaned_obs = {}
+        for ok_k, ov_v in state['observations'].items():
+            if isinstance(ov_v, str):
+                cleaned_obs[ok_k] = detect_prompt_injection(ov_v)['sanitized']
+            else:
+                cleaned_obs[ok_k] = ov_v
+        state = {**state, 'observations': cleaned_obs}
+
     has_vision = bool(provider_registry().status(snapshot).get('vision', False))
     tmp_root = DATA / 'tmp'
     tmp_root.mkdir(parents=True, exist_ok=True)
@@ -2478,17 +2515,29 @@ def complete_with_screen(purpose, system, state, snapshot, *, cancel=None, deadl
                 images = (screenshot,)
             except Exception:
                 images = ()
-        if screen and not has_vision:
+        if screen and not has_vision and pe.privacy_config(settings).get('cloud_screen_sharing_enabled'):
             try:
                 import screen_watch
                 seen = screen_watch.look_now(str(state.get('request', ''))[:500])
                 if seen:
                     state = dict(state)
-                    state['observations'] = dict(state.get('observations') or {}, screen_seen_by_gemini=seen)
+                    state['observations'] = dict(state.get('observations') or {}, screen_seen_by_gemini=detect_prompt_injection(seen)['sanitized'])
             except Exception:
                 pass
-        return complete_model(purpose, system, state, provider_snapshot=snapshot,
-                              images=images, cancel=cancel, deadline=deadline)
+        reply = complete_model(purpose, system, state, provider_snapshot=snapshot,
+                               images=images, cancel=cancel, deadline=deadline)
+        try:
+            pe.record_model_usage(
+                provider=prov_name,
+                model=getattr(snapshot, 'model', ''),
+                purpose=purpose,
+                prompt_chars=len(str(system or '')) + len(json.dumps(state, default=str)),
+                completion_chars=len(str(reply or '')),
+                had_screen=bool(images),
+            )
+        except Exception:
+            pass
+        return reply
 
 
 def routed_snapshot(message, *, source='chat', task_context=None):
@@ -3015,17 +3064,35 @@ def _operator_llm_completer(sys_prompt: str, llm_state: dict, obs: dict) -> str:
     return complete_model("reply", sys_prompt, llm_state, provider_snapshot=snap)
 
 
-def execute_automation_prompt(bot_id: str, prompt: str) -> str:
-    loc = local_response(prompt, {})
-    if loc:
-        return loc[0]
+def execute_automation_prompt(bot_id: str, prompt: str) -> dict:
+    """Execute an automation or mission step and return a standardized ExecutionResult dict (never masking errors as 'Executed')."""
+    from execution_contract import succeeded, failed
+    started = time.perf_counter()
     try:
+        loc = local_response(prompt, {})
+        if loc and loc[0]:
+            ms = round((time.perf_counter() - started) * 1000)
+            return succeeded(
+                str(loc[0]),
+                evidence={"bot_id": bot_id, "route": "local_response", "kind": loc[1] if len(loc) > 1 else "local"},
+                elapsed_ms=ms,
+            ).to_dict()
         res = chat(prompt, source="chat")
-        if isinstance(res, dict) and res.get("answer"):
-            return str(res["answer"])
+        ms = round((time.perf_counter() - started) * 1000)
+        if isinstance(res, dict):
+            if res.get("error"):
+                return failed(str(res["error"]), retryable=True, elapsed_ms=ms).to_dict()
+            ans = str(res.get("answer") or "").strip()
+            if ans:
+                return succeeded(
+                    ans,
+                    evidence={"bot_id": bot_id, "route": res.get("mode") or "chat"},
+                    elapsed_ms=ms,
+                ).to_dict()
+        return failed(f"No verified response returned for prompt on {bot_id}", retryable=True, elapsed_ms=ms).to_dict()
     except Exception as exc:
-        return f"Executed '{prompt}' on {bot_id} ({exc})"
-    return f"Executed '{prompt}' on {bot_id}"
+        ms = round((time.perf_counter() - started) * 1000)
+        return failed(str(exc), retryable=True, elapsed_ms=ms).to_dict()
 
 
 class Handler(BaseHTTPRequestHandler):
@@ -3096,6 +3163,7 @@ class Handler(BaseHTTPRequestHandler):
         self._method_not_allowed("PUT")
 
     def do_DELETE(self):
+        raw_req_path = self.path
         parsed = urllib.parse.urlsplit(self.path)
         self.path = parsed.path
         if self.path.startswith("/api/bots/rooms/"):
@@ -3107,6 +3175,18 @@ class Handler(BaseHTTPRequestHandler):
             except Exception as exc:
                 self._send({"error": str(exc)}, getattr(exc, "status", 400))
             return
+        if self.path.startswith("/api/missions/"):
+            if not self._admit("DELETE"):
+                return
+            try:
+                import ops_routes
+                handled, resp, code = ops_routes.try_handle_delete(raw_req_path, data_dir=DATA, vault_dir=VAULT)
+                if handled:
+                    self._send(resp, code)
+                    return
+            except Exception as exc:
+                self._send({"error": str(exc)}, getattr(exc, "status", 400))
+                return
         self._method_not_allowed("DELETE")
 
     def do_PATCH(self):
@@ -3116,10 +3196,21 @@ class Handler(BaseHTTPRequestHandler):
         self._method_not_allowed("OPTIONS")
 
     def do_GET(self):
+        raw_req_path = self.path
         parsed = urllib.parse.urlsplit(self.path)
         self.path = parsed.path
         if not self._admit("GET"):
             return
+        if self.path.startswith(("/api/missions", "/api/workflows", "/api/scheduler/", "/api/permissions/", "/api/presence/")):
+            try:
+                import ops_routes
+                handled, resp, code = ops_routes.try_handle_get(raw_req_path, data_dir=DATA, vault_dir=VAULT)
+                if handled:
+                    self._send(resp, code)
+                    return
+            except Exception as exc:
+                self._send({"error": str(exc)}, getattr(exc, "status", 400))
+                return
         if self.path == "/api/google/callback":
             page = google_connect.handle_callback(urllib.parse.parse_qs(parsed.query))
             self._bytes(page["html"].encode("utf-8"), "text/html; charset=utf-8", html=True)
@@ -3178,7 +3269,7 @@ class Handler(BaseHTTPRequestHandler):
             except Exception as exc:
                 self._send({'error': str(exc)}, getattr(exc, 'status', 400))
             return
-        if self.path in ('/core-settings.mjs', '/models.mjs', '/skills.mjs', '/bot-computer.mjs', '/memory-vault.mjs'):
+        if self.path in ('/core-settings.mjs', '/models.mjs', '/skills.mjs', '/bot-computer.mjs', '/memory-vault.mjs', '/mission-control.mjs'):
             self._bytes((HUD / self.path[1:]).read_bytes(), "text/javascript; charset=utf-8")
         elif self.path in ("/favicon.ico", "/atlas.ico") and (HUD / "desktop-app" / "atlas.ico").exists():
             self._bytes((HUD / "desktop-app" / "atlas.ico").read_bytes(), "image/x-icon")
@@ -4211,6 +4302,17 @@ class Handler(BaseHTTPRequestHandler):
                             webbrowser.open(page_url)
                             response["profile"] = "default"
             else:
+                import ops_routes
+                handled, resp, code = ops_routes.try_handle_post(
+                    self.path,
+                    payload,
+                    data_dir=DATA,
+                    vault_dir=VAULT,
+                    executor=execute_automation_prompt,
+                )
+                if handled:
+                    self._send(resp, code)
+                    return
                 self._send({"error": "Not found"}, 404)
                 return
             self._send(response)
@@ -4258,8 +4360,8 @@ if __name__ == "__main__":
     except Exception:
         pass
     try:
-        import grok_features
-        grok_features.start_automation_worker(DATA, executor=execute_automation_prompt)
+        from durable_scheduler import DurableScheduler
+        DurableScheduler.instance(DATA).start_worker(executor=execute_automation_prompt)
     except Exception:
         pass
     ThreadingHTTPServer(("127.0.0.1", 9120), Handler).serve_forever()
