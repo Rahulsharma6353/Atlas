@@ -219,14 +219,29 @@ class PermissionEngine:
         return self.privacy_config(cfg)
 
     @staticmethod
-    def is_local_provider(provider: str) -> bool:
+    def is_local_provider(provider: str, endpoint: str | None = None) -> bool:
         p = str(provider or "").strip().lower()
-        return p in LOCAL_PROVIDERS or p.startswith("ollama")
+        if p in LOCAL_PROVIDERS or p.startswith("ollama"):
+            return True
+        if p == "compatible" and endpoint:
+            try:
+                parsed = urllib.parse.urlsplit(str(endpoint))
+                return parsed.scheme == "http" and parsed.hostname in {"127.0.0.1", "localhost", "::1"}
+            except Exception:
+                return False
+        return False
 
-    def can_send_to_provider(self, provider: str, *, include_screen: bool = False, settings: dict[str, Any] | None = None) -> tuple[bool, str]:
+    def can_send_to_provider(
+        self,
+        provider: str,
+        *,
+        include_screen: bool = False,
+        settings: dict[str, Any] | None = None,
+        endpoint: str | None = None,
+    ) -> tuple[bool, str]:
         """Central privacy gate checked before model inference and screenshot attachment."""
         p_cfg = self.privacy_config(settings)
-        is_local = self.is_local_provider(provider)
+        is_local = self.is_local_provider(provider, endpoint=endpoint)
         if is_local:
             if include_screen and not p_cfg["screen_access_enabled"]:
                 return False, "Screen access is disabled in Settings."

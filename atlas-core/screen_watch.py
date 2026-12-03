@@ -117,7 +117,17 @@ def prompt_view():
 
 
 def look_now(question="", timeout=25):
-    """Describe the current screen with one Gemini call (used when the user asks Atlas to look)."""
+    """Describe the current screen locally in local_only privacy mode, or with Gemini when cloud vision is allowed."""
+    cfg = _settings_reader() if callable(_settings_reader) else {}
+    if str((cfg or {}).get("privacy_mode") or "").lower() == "local_only" or not (cfg or {}).get("cloud_screen_sharing_enabled", False):
+        try:
+            import computer_use
+            ocr = computer_use.run_windows_ocr(monitor="0")
+            if ocr.get("ok") and ocr.get("text"):
+                return "Local Windows OCR screen text:\n" + str(ocr["text"])[:1800]
+        except Exception:
+            pass
+        return ""
     key = _google_key()
     if not key:
         return ""

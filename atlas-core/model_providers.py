@@ -23,6 +23,17 @@ def _is_loopback(endpoint):
     return parsed.scheme == 'http' and parsed.hostname in {'127.0.0.1', 'localhost', '::1'}
 
 
+_LOCAL_VISION_PREFIXES = (
+    'gemma4', 'gemma3', 'qwen3.6', 'qwen3.5', 'qwen2.5vl', 'qwen2-vl',
+    'llava', 'minicpm-v', 'llama3.2-vision', 'pixtral', 'atlas-frontier',
+)
+
+
+def _is_local_vision_model(model_id):
+    low = str(model_id or '').strip().lower()
+    return any(low == p or low.startswith(p + ':') or low.startswith(p + '-') for p in _LOCAL_VISION_PREFIXES)
+
+
 class ModelSecrets:
     def __init__(self, data_dir=None, *, loader=None):
         self.data_dir=Path(data_dir or Path(__file__).parent/'data')
@@ -95,8 +106,13 @@ class ProviderRegistry:
 
     def status(self,snapshot):
         snapshot=self._validated(snapshot)
+        has_vision = (
+            _is_loopback(snapshot.endpoint) and _is_local_vision_model(snapshot.model)
+            if snapshot.provider == 'compatible'
+            else snapshot.provider not in ('compatible', 'grok', 'deepseek')
+        )
         result={'name':snapshot.provider,'model':snapshot.model,'text':True,
-                'vision':snapshot.provider not in ('compatible','grok','deepseek'),'configured':False,'available':False,
+                'vision':has_vision,'configured':False,'available':False,
                 'state':'disabled','message':'Reasoning is disabled in Local only mode.'}
         if snapshot.mode=='local_only':
             return result
@@ -126,7 +142,8 @@ class ProviderRegistry:
         with self._lock:
             epoch=self._epochs.get(snapshot.provider,0)
         try:
-            if snapshot.provider in ('compatible','grok','deepseek') and request.images:
+            local_vision_ok = snapshot.provider == 'compatible' and _is_loopback(snapshot.endpoint) and _is_local_vision_model(snapshot.model)
+            if request.images and snapshot.provider in ('compatible', 'grok', 'deepseek') and not local_vision_ok:
                 raise InferenceUnavailable()
             if snapshot.provider=='codex':
                 if not self.codex.configured():
@@ -183,13 +200,22 @@ class ProviderRegistry:
             return 'https://generativelanguage.googleapis.com/v1beta/models/'+quote(model,safe='')+':generateContent',headers,{'systemInstruction':{'parts':[{'text':request.system}]},'contents':[{'role':'user','parts':parts}],'generationConfig':{'maxOutputTokens':4096}}
         if key:
             headers['Authorization']='Bearer '+key
-        chat={'model':model,'messages':[{'role':'system','content':request.system},{'role':'user','content':state}],'stream':False}
+        user_content = (
+            [{'type':'text','text':state}] + [{'type':'image_url','image_url':{'url':f'data:{mime};base64,{data}'}} for mime,data in images]
+            if images and snapshot.provider == 'compatible'
+            else state
+        )
+        chat={'model':model,'messages':[{'role':'system','content':request.system},{'role':'user','content':user_content}],'stream':False}
         if snapshot.provider=='grok':
             return 'https://api.x.ai/v1/chat/completions',headers,chat
         if snapshot.provider=='deepseek':
             return 'https://api.deepseek.com/v1/chat/completions',headers,chat
         if snapshot.provider=='compatible' and _is_loopback(snapshot.endpoint):
-            chat['reasoning_effort']='none'
+            req_lane = request.state.get('route_lane') if isinstance(request.state, dict) else None
+            if req_lane == 'complex' and request.purpose == 'reply':
+                chat['reasoning_effort'] = 'medium'
+            else:
+                chat['reasoning_effort'] = 'none'
             chat['temperature']=0.15
             if request.purpose in ('plan','teaching'):
                 chat['response_format']={'type':'json_object'}

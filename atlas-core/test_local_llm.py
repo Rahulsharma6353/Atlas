@@ -248,6 +248,40 @@ class LocalLlmTests(unittest.TestCase):
             del_res = vt.delete_sample(res['sample']['id'])
             self.assertFalse(del_res['profile']['trained'])
 
+    def test_strict_local_only_privacy_allows_loopback_ollama_and_blocks_cloud(self):
+        import tempfile
+        from pathlib import Path
+        from model_router import choose_snapshot, save_routing
+        from permission_engine import PermissionEngine
+
+        with tempfile.TemporaryDirectory() as tmp:
+            data = Path(tmp)
+            (data / 'settings.json').write_text('{"privacy_mode": "local_only"}', encoding='utf-8')
+            pe = PermissionEngine(data)
+            ok_local, _ = pe.can_send_to_provider('compatible', endpoint='http://127.0.0.1:11434/v1')
+            ok_remote, _ = pe.can_send_to_provider('compatible', endpoint='https://api.example.com/v1')
+            ok_openai, _ = pe.can_send_to_provider('openai')
+            self.assertTrue(ok_local)
+            self.assertFalse(ok_remote)
+            self.assertFalse(ok_openai)
+
+            primary = ProviderSnapshot(1, 'connected', 'compatible', 'atlas-agent:latest', 'http://127.0.0.1:11434/v1')
+            listed = {
+                'compatible': [{'id': 'atlas-agent:latest', 'name': 'atlas agent (Local)', 'level': 'Workhorse', 'efforts': []}],
+                'deepseek': [{'id': 'deepseek-reasoner', 'name': 'DeepSeek Reasoner', 'level': 'Frontier', 'efforts': []}],
+            }
+            save_routing(data, {
+                'enabled': True,
+                'simple': {'provider': 'compatible', 'model': 'atlas-agent:latest'},
+                'complex': {'provider': 'auto_cloud', 'model': ''},
+                'voice': {'provider': 'same_simple', 'model': ''},
+            })
+            snap_c, lane_c, reason_c = choose_snapshot(
+                data, 'Refactor this Python database schema', primary, {'compatible', 'deepseek'}, source='chat', listed=listed
+            )
+            self.assertEqual((snap_c.provider, snap_c.model, lane_c), ('compatible', 'atlas-agent:latest', 'complex'))
+            self.assertIn('local_privacy', reason_c)
+
 
 if __name__ == '__main__':
     unittest.main()

@@ -150,6 +150,13 @@ def resolve_lane(data_dir, lane: str, primary: ProviderSnapshot, signed_in: set[
     """Resolve a lane ('simple', 'complex', 'voice') into an executable ProviderSnapshot + description."""
     if primary.mode == 'local_only':
         return primary, 'local_only'
+    strict_local_privacy = False
+    try:
+        s_file = Path(data_dir) / 'settings.json'
+        if s_file.is_file():
+            strict_local_privacy = str(json.loads(s_file.read_text(encoding='utf-8')).get('privacy_mode') or '').lower() == 'local_only'
+    except Exception:
+        pass
     cfg = load_routing(data_dir)
     if not cfg.get('enabled', True):
         return primary, 'primary'
@@ -159,6 +166,14 @@ def resolve_lane(data_dir, lane: str, primary: ProviderSnapshot, signed_in: set[
         spec = cfg.get('simple') or {'provider': 'primary', 'model': ''}
     provider = spec.get('provider', 'primary')
     model = spec.get('model', '')
+
+    if strict_local_privacy and provider != 'compatible':
+        local_models = listed.get('compatible') or []
+        if primary.provider == 'compatible':
+            return primary, 'local_privacy_primary'
+        if local_models:
+            return _snapshot_for('compatible', local_models[0]['id'], primary), f'local_privacy:{local_models[0]["id"]}'
+        return primary, 'local_privacy_primary'
 
     if provider == 'primary':
         return primary, 'primary'
