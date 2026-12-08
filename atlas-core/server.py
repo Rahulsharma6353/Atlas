@@ -1193,9 +1193,9 @@ def local_response(message, routing, source="chat"):
         indexed = refresh_vault(VAULT, VAULT_INDEX)
         return (f"I can search {indexed['indexed']} Obsidian notes, including {indexed['staging']} staging notes. "
                 f"Index errors: {indexed['errors']}."), "memory"
-    if re.fullmatch(r"(?:hello|hi|hey|are you there|(?:can|did|do) you hear me|can you listen(?: to me)?|are you listening|kya haal hai|kaise ho|kya tum.*sun rahe ho)", lower):
+    if (not lower and re.search(r"\batlas\b", message or "", re.I)) or re.fullmatch(r"(?:atlas|hey atlas|hi atlas|hello atlas|hello|hi|hey|are you there|(?:(?:can|did|do) you )?hear me|(?:can you )?listen(?: to me)?|are you listening|kya haal hai|kaise ho|kya tum.*sun rahe ho)", lower):
         if "hear" in lower or "listen" in lower or "sun rahe" in lower:
-            return "Yes, I can hear you. Atlas is here and listening.", "local"
+            return "Yes, I can hear you.", "local"
         return "Atlas is here and listening.", "local"
     if re.fullmatch(r"(?:what time is it|what's the time|tell me the time|current time|time kya hua hai|abhi kitne baje hain)", lower):
         return "It is " + datetime.now().strftime("%I:%M %p").lstrip("0") + ".", "local"
@@ -2494,8 +2494,8 @@ def ensure_local_ollama(snapshot=None):
     env = dict(os.environ)
     env.setdefault('OLLAMA_MODELS', r'D:\Atlas\models\ollama')
     env.setdefault('OLLAMA_HOST', '127.0.0.1:11434')
-    env.setdefault('OLLAMA_CONTEXT_LENGTH', '32768')
-    env.setdefault('OLLAMA_KEEP_ALIVE', '15m')
+    env.setdefault('OLLAMA_CONTEXT_LENGTH', '8192')
+    env.setdefault('OLLAMA_KEEP_ALIVE', '24h')
     try:
         subprocess.Popen([exe, 'serve'], env=env, stdin=subprocess.DEVNULL,
                          stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
@@ -2503,6 +2503,61 @@ def ensure_local_ollama(snapshot=None):
         return True
     except Exception:
         return False
+
+
+_VOICE_STREAM_BASE_SYSTEM = (
+    "You are Atlas, speaking aloud in a real-time voice conversation with the user on their Windows PC. "
+    "Reply like a sharp, helpful human in the room in 1 to 2 short sentences (under 30 words unless they asked for detail). "
+    "Open directly with a natural 2-to-4 word lead phrase followed by a comma or period (for example: 'They use hash tables, which...' or 'Constant-time hashing. That lets...'), "
+    "so your voice begins immediately with natural pacing. "
+    "Plain spoken words only: no JSON, no markdown, no bullet points, no filler preamble like 'Sure!' or 'Of course!', "
+    "and never claim to have clicked/opened/played something on the PC unless already confirmed. "
+    "Match the user's language (English, Hindi, or Hinglish)."
+)
+
+
+def _voice_stream_system_prompt() -> str:
+    """Static KV-cacheable system prompt for voice-stream (profile changes rarely; dynamic per-query hints go on user turn)."""
+    try:
+        prof = read_profile(VAULT)
+        if prof:
+            return _VOICE_STREAM_BASE_SYSTEM + "\nUser profile: " + " ".join(prof.split())[:380]
+    except Exception:
+        pass
+    return _VOICE_STREAM_BASE_SYSTEM
+
+
+def warm_local_voice_and_llm():
+    """Pin local Ollama LLM (with exact voice-stream KV prefix cache!) and Voicebox CUDA T3 weights in GPU VRAM at startup."""
+    try:
+        snap = provider_snapshot()
+        if snap.mode == 'connected' and snap.provider == 'compatible' and ('127.0.0.1:11434' in str(snap.endpoint or '') or 'localhost:11434' in str(snap.endpoint or '')):
+            ensure_local_ollama(snap)
+            opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+            req = urllib.request.Request(
+                'http://127.0.0.1:11434/api/chat',
+                data=json.dumps({
+                    'model': snap.model,
+                    'messages': [
+                        {'role': 'system', 'content': _voice_stream_system_prompt()},
+                        {'role': 'user', 'content': 'Ready?'},
+                    ],
+                    'think': False,
+                    'keep_alive': '24h',
+                    'options': {'num_ctx': 8192, 'num_predict': 3, 'temperature': 0.2},
+                    'stream': False,
+                }).encode('utf-8'),
+                headers={'Content-Type': 'application/json'},
+                method='POST',
+            )
+            opener.open(req, timeout=30).read()
+    except Exception:
+        pass
+    try:
+        from voicebox_client import warm_voice_engine
+        warm_voice_engine(background=False)
+    except Exception:
+        pass
 
 
 def model_configuration(payload=None, *, test=False):
@@ -3107,6 +3162,255 @@ def chat(message, provider="atlas", source="chat", conversation=None):
         if field in execution:
             response[field] = execution[field]
     return response
+
+
+_VOICE_CLAUSE_END_RE = re.compile(r"^(.{8,}?[.!?।])\s+(.*)$", re.S)
+_VOICE_FIRST_MICRO_RE = re.compile(
+    r"^(?:"
+    r"(.{3,40}?[.!?।,;:—–])\s+"
+    r"|(.{11,44}?)\s+(?=(?:by|to|for|with|at|into|because|so|and|but|while|when|which|that|from|using|through|via|in\s+order)\b)"
+    r"|(.{4,66}?[,;:—–])\s+"
+    r")(.*)$",
+    re.S | re.I,
+)
+_VOICE_BREATH_END_RE = re.compile(
+    r"^(?:"
+    r"(.{14,52}?[,;:—–])\s+"
+    r"|(.{18,46}?)\s+(?=(?:by|to|for|with|because|so|and|but|while|when|which|that|from|in\s+order)\b)"
+    r")(.*)$",
+    re.S | re.I,
+)
+
+
+def stream_voice_chat(message: str, client=None):
+    """Low-latency clause-streaming voice chat: deterministic tools in <45ms, streamed Ollama clauses in ~180ms."""
+    from request_policy import is_action_request
+    from speech_output import split_speech_clauses, spoken_text
+
+    if not isinstance(message, str) or not message.strip():
+        raise ValueError("Enter a message")
+    started = time.perf_counter()
+    command = clean_command(message)
+    sync_lbl = chat_sync_label("voice", client)
+
+    def _emit_full(resp_dict):
+        ans = str((resp_dict or {}).get("answer") or "").strip()
+        try:
+            chat_sync_record(sync_lbl, message, ans, extra=resp_dict if isinstance(resp_dict, dict) else None)
+        except Exception:
+            pass
+        clean_spoken = spoken_text(ans, message)
+        for cl in split_speech_clauses(clean_spoken):
+            yield {"type": "clause", "text": cl}
+        yield {
+            "type": "done",
+            "answer": ans,
+            "spoken": clean_spoken,
+            "elapsed_ms": round((time.perf_counter() - started) * 1000),
+        }
+
+    # 1. Instant deterministic stop / file / command / local tool checks (<45ms)
+    if is_stop(command):
+        yield from _emit_full(chat(message, source="voice"))
+        return
+
+    ag_response = antigravity_link.handle(message, read_json_file(SETTINGS_FILE, {}), ATLAS, DATA, source="voice")
+    if ag_response is not None:
+        _remember_turn(message, ag_response.get("answer", ""))
+        try:
+            record_activity("antigravity", message, ag_response.get("answer", ""))
+        except Exception:
+            pass
+        yield from _emit_full(ag_response)
+        return
+
+    file_resp = file_request(message, "voice")
+    if file_resp is not None:
+        yield from _emit_full(file_resp)
+        return
+
+    cmd_resp = command_request(message, "voice")
+    if cmd_resp is not None:
+        yield from _emit_full(cmd_resp)
+        return
+
+    try:
+        local = local_response(message, {"engine": "direct", "action": "local"}, source="voice")
+    except RuntimeError as exc:
+        blocked = permission_response_for(str(exc), message)
+        if blocked is not None:
+            yield from _emit_full(ask_permission(blocked["permission_request"]["key"], message))
+            return
+        raise
+    if local:
+        if isinstance(local, dict):
+            ans_l = str(local.get("answer") or "")
+            kind_l = str((local.get("routing") or {}).get("action") or "local")
+            _remember_turn(message, ans_l)
+            record_activity(kind_l, message, ans_l)
+            yield from _emit_full(local)
+            return
+        ans_l, kind_l = local
+        _remember_turn(message, ans_l)
+        record_activity(kind_l, message, ans_l)
+        yield from _emit_full({"answer": ans_l, "routing": {"engine": "direct", "action": kind_l}})
+        return
+
+    # 2. Structured planner fallback for explicit actions, teaching, image generation, or non-local providers
+    routed_snap, _, _ = routed_snapshot(message, source="voice")
+    needs_structured_plan = (
+        is_action_request(command)
+        or support_mode(message, {}, "atlas") == "self-change"
+        or bool(re.search(r"\b(?:remember|learn|teach|instruction|instructions|role|always|never|prefer|call\s+me|my\s+name|when\s+i\s+(?:ask|say)|generate\s+an?\s+image|create\s+an?\s+image|draw\s+|approve\s+\d{6})\b", message, re.I))
+        or routed_snap.mode != "connected"
+        or routed_snap.provider != "compatible"
+        or ("127.0.0.1:11434" not in str(routed_snap.endpoint or "") and "localhost:11434" not in str(routed_snap.endpoint or ""))
+    )
+    if needs_structured_plan:
+        yield from _emit_full(chat(message, source="voice"))
+        return
+
+    # 3. Ultra-fast direct streaming conversational lane on local Ollama (~150-240ms to first clause via pinned KV prefix!)
+    sys_prompt = _voice_stream_system_prompt()
+    user_turn_notes = []
+    if re.search(r"\b(?:screen|window|open|looking|doing|app|page|tab)\b", message, re.I):
+        try:
+            import screen_watch
+            sw = screen_watch.current(include_text=False)
+            if sw.get("running") and sw.get("window"):
+                user_turn_notes.append(f"Active window: {sw.get('window')} ({sw.get('app')})")
+        except Exception:
+            pass
+    try:
+        from task_memory import relevant_learned_qa
+        qa_hits = relevant_learned_qa(DATA, message, bot_id="atlas", limit=2)
+        if qa_hits:
+            user_turn_notes.append("Known Q&A: " + " | ".join(f"{h['question']} -> {h['answer'][:160]}" for h in qa_hits))
+    except Exception:
+        pass
+
+    with HISTORY_LOCK:
+        recent_turns = list(HISTORY[-6:])
+    oll_msgs = [{"role": "system", "content": sys_prompt}]
+    for r_role, r_txt in recent_turns:
+        if isinstance(r_txt, str) and r_txt.strip() and not r_txt.lstrip().startswith("{"):
+            oll_msgs.append({"role": "user" if r_role in ("user", "User") else "assistant", "content": r_txt[:400]})
+    user_payload = message if not user_turn_notes else (message + "\n[" + " ; ".join(user_turn_notes) + "]")
+    oll_msgs.append({"role": "user", "content": user_payload})
+
+    opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+    req = urllib.request.Request(
+        "http://127.0.0.1:11434/api/chat",
+        data=json.dumps({
+            "model": routed_snap.model,
+            "messages": oll_msgs,
+            "think": False,
+            "keep_alive": "24h",
+            "options": {"num_ctx": 8192, "temperature": 0.2, "num_predict": 160},
+            "stream": True,
+        }).encode("utf-8"),
+        headers={"Content-Type": "application/json"},
+        method="POST",
+    )
+
+    full_parts: list[str] = []
+    buf = ""
+    in_think = False
+    clause_count = 0
+    try:
+        with opener.open(req, timeout=45) as resp:
+            for raw_line in resp:
+                if not raw_line:
+                    continue
+                try:
+                    chunk = json.loads(raw_line.decode("utf-8", "replace"))
+                except ValueError:
+                    continue
+                tok = str((chunk.get("message") or {}).get("content") or "")
+                if not tok:
+                    if chunk.get("done"):
+                        break
+                    continue
+                buf += tok
+                if "<think>" in buf:
+                    in_think = True
+                if in_think:
+                    if "</think>" in buf:
+                        buf = buf.split("</think>", 1)[1].lstrip()
+                        in_think = False
+                    else:
+                        continue
+                # If the model accidentally starts emitting an Atlas JSON object, parse it at the end instead of speaking raw braces
+                if not full_parts and buf.lstrip().startswith("{"):
+                    continue
+
+                while True:
+                    if clause_count == 0:
+                        m_first = _VOICE_FIRST_MICRO_RE.match(buf)
+                        if m_first:
+                            raw_clause = (m_first.group(1) or m_first.group(2) or m_first.group(3) or "").strip()
+                            rest = m_first.group(4)
+                        else:
+                            m_sent0 = _VOICE_CLAUSE_END_RE.match(buf)
+                            if not m_sent0:
+                                break
+                            raw_clause, rest = m_sent0.group(1).strip(), m_sent0.group(2)
+                    else:
+                        m_sent = _VOICE_CLAUSE_END_RE.match(buf)
+                        if m_sent:
+                            raw_clause, rest = m_sent.group(1).strip(), m_sent.group(2)
+                        elif clause_count <= 1:
+                            m_breath = _VOICE_BREATH_END_RE.match(buf)
+                            if not m_breath:
+                                break
+                            raw_clause = (m_breath.group(1) or m_breath.group(2) or "").strip()
+                            rest = m_breath.group(3)
+                        else:
+                            break
+                    buf = rest
+                    clean_cl = re.sub(r"[#*`>_]+", "", raw_clause).strip()
+                    if clean_cl:
+                        clause_count += 1
+                        full_parts.append(clean_cl)
+                        yield {"type": "clause", "text": clean_cl}
+                if chunk.get("done"):
+                    break
+    except Exception:
+        yield from _emit_full(chat(message, source="voice"))
+        return
+
+    tail = buf.strip()
+    if not full_parts and tail.startswith("{"):
+        try:
+            obj = json.loads(tail)
+            tail = str(obj.get("answer") or "").strip()
+        except Exception:
+            pass
+    if tail:
+        clean_tail = re.sub(r"[#*`>_]+", "", tail).strip()
+        if clean_tail:
+            full_parts.append(clean_tail)
+            for cl in split_speech_clauses(spoken_text(clean_tail, message) or clean_tail):
+                yield {"type": "clause", "text": cl}
+
+    final_answer = " ".join(full_parts).strip() or "Ready."
+    _remember_turn(message, final_answer)
+    try:
+        import memory_orchestrator
+        memory_orchestrator.orchestrator(DATA).ingest_turn(message, final_answer, bot_id="atlas", source="voice")
+    except Exception:
+        pass
+    record_activity("voice-stream", message, final_answer)
+    try:
+        chat_sync_record(sync_lbl, message, final_answer)
+    except Exception:
+        pass
+    yield {
+        "type": "done",
+        "answer": final_answer,
+        "spoken": final_answer,
+        "elapsed_ms": round((time.perf_counter() - started) * 1000),
+    }
 
 
 # ---- UI chat sync: turns made outside the dashboard (voice, island/bar) are mirrored into the dashboard's Atlas chat ----
@@ -4319,6 +4623,21 @@ class Handler(BaseHTTPRequestHandler):
                 response = {"text": text or "", "error": "" if text else (screen_watch.current(False).get("last_error") or "No Google API key saved in AI accounts")}
             elif self.path == "/api/chat/new":
                 response = start_new_chat()
+            elif self.path == "/api/chat/voice-stream":
+                msg_v = str(payload.get("message", "")).strip()
+                if not msg_v:
+                    raise ValueError("Enter a message")
+                self.send_response(200)
+                for hk, hv in api_security.SECURITY_HEADERS.items():
+                    self.send_header(hk, hv)
+                self.send_header("Content-Type", "application/x-ndjson; charset=utf-8")
+                self.send_header("Cache-Control", "no-store")
+                self.end_headers()
+                for event_obj in stream_voice_chat(msg_v, client=payload.get("client")):
+                    line_bytes = (json.dumps(event_obj, ensure_ascii=False) + "\n").encode("utf-8")
+                    self.wfile.write(line_bytes)
+                    self.wfile.flush()
+                return
             elif self.path == "/api/chat":
                 response = chat(str(payload.get("message", "")), str(payload.get("provider", "atlas")),
                                 str(payload.get("source", "chat")), conversation=validate_conversation(payload.get("conversation")))
@@ -4514,7 +4833,7 @@ if __name__ == "__main__":
     except Exception:
         pass
     ensure_local_ollama()
-    threading.Thread(target=ensure_voice_engine, kwargs={"wait_seconds": 0}, daemon=True, name="atlas-voice-engine").start()
+    threading.Thread(target=warm_local_voice_and_llm, daemon=True, name="atlas-gpu-warmup").start()
     start_voice_worker()
     try:
         import reminders

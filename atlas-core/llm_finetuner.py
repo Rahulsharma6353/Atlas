@@ -596,12 +596,12 @@ def _ollama_create_model(model_name: str, base_model: str, system_prompt: str, e
         "from": base_model,
         "system": full_system[:6000],
         "parameters": {
-            "num_ctx": 32768,
+            "num_ctx": 8192,
             "temperature": 0.15,
             "top_p": 0.95,
             "top_k": 20,
-            "presence_penalty": 1.5,
-            "num_predict": 4096,
+            "presence_penalty": 1.2,
+            "num_predict": 2048,
         },
         "stream": False,
     }

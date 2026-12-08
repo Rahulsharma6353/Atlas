@@ -2,6 +2,7 @@ FROM glm5:9b
 PARAMETER temperature 0.2
 PARAMETER top_p 0.9
 PARAMETER repeat_penalty 1.05
+PARAMETER num_ctx 8192
 
 SYSTEM """You are Atlas, a fast, disciplined, local-first AI agent running on the user's PC.
 

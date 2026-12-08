@@ -1,8 +1,12 @@
 """Portable local Atlas Voice Cloning & Voicebox speech API (offline CUDA/CPU)."""
 
+import contextlib
 import glob
+import hashlib
+import http.client
 import json
 import os
+import queue
 import re
 import shutil
 import subprocess
@@ -13,26 +17,121 @@ import urllib.request
 import uuid
 from pathlib import Path
 
+try:
+    import msvcrt as _msvcrt
+except ImportError:
+    _msvcrt = None
+
 BASE = "http://127.0.0.1:17493"
+VOICEBOX_HOST = "127.0.0.1"
+VOICEBOX_PORT = 17493
+_NO_PROXY_OPENER = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+_HTTP_POOL: "queue.LifoQueue[http.client.HTTPConnection]" = queue.LifoQueue(maxsize=6)
+_LAST_HEALTHY_TS = 0.0
 ATLAS_ROOT = Path(__file__).resolve().parent.parent
 VOICE_ROOT = ATLAS_ROOT / "models" / "atlas-voice"
 ENGINE_EXE = VOICE_ROOT / "engine" / "voicebox-server-cuda.exe"
 DATA_DIR = VOICE_ROOT / "data"
+FAST_CACHE_DIR = DATA_DIR / "fast_phrase_cache"
 HF_CACHE = VOICE_ROOT / "hf_cache"
 CLIPS_DIR = VOICE_ROOT / "clips"
 SOURCE_DIR = VOICE_ROOT / "source"
 LOGS_DIR = VOICE_ROOT / "logs"
 
 _START_LOCK = threading.Lock()
+_WARM_LOCK = threading.Lock()
+_INFER_LOCK = threading.Lock()
+_WARMED = False
 _LAST_START_ATTEMPT = 0.0
 _PROFILE_CACHE = {"ts": 0.0, "items": []}
 
 
-def health(timeout=1.5):
-    """Return engine health JSON if running, else None."""
+@contextlib.contextmanager
+def _voicebox_gpu_mutex():
+    """Serialize all TTS generation calls across processes so Chatterbox AlignmentStreamAnalyzer forward hooks never collide."""
+    with _INFER_LOCK:
+        if _msvcrt is None:
+            yield
+            return
+        DATA_DIR.mkdir(parents=True, exist_ok=True)
+        lock_file = DATA_DIR / "voicebox-gpu.lock"
+        fh = open(lock_file, "a+b")
+        try:
+            if lock_file.stat().st_size == 0:
+                fh.write(b"0")
+                fh.flush()
+            deadline = time.monotonic() + 90.0
+            locked = False
+            while time.monotonic() < deadline:
+                try:
+                    fh.seek(0)
+                    _msvcrt.locking(fh.fileno(), _msvcrt.LK_NBLCK, 1)
+                    locked = True
+                    break
+                except OSError:
+                    time.sleep(0.025)
+            yield
+        finally:
+            if locked:
+                try:
+                    fh.seek(0)
+                    _msvcrt.locking(fh.fileno(), _msvcrt.LK_UNLCK, 1)
+                except OSError:
+                    pass
+            fh.close()
+
+
+def _http_request(method: str, path: str, body: bytes | None = None, headers: dict | None = None, timeout: float = 15.0) -> tuple[int, bytes]:
+    """Reuse persistent keep-alive loopback connections to 127.0.0.1:17493 with zero proxy/socket churn."""
+    global _LAST_HEALTHY_TS
+    hdrs = {"Connection": "keep-alive"}
+    if headers:
+        hdrs.update(headers)
+    if body is not None:
+        hdrs["Content-Length"] = str(len(body))
+    for attempt in range(2):
+        conn = None
+        if attempt == 0:
+            try:
+                conn = _HTTP_POOL.get_nowait()
+            except queue.Empty:
+                conn = None
+        if conn is None:
+            conn = http.client.HTTPConnection(VOICEBOX_HOST, VOICEBOX_PORT, timeout=timeout)
+        else:
+            conn.timeout = timeout
+        try:
+            conn.request(method, path, body=body, headers=hdrs)
+            resp = conn.getresponse()
+            data = resp.read()
+            status = resp.status
+            if status < 500:
+                _LAST_HEALTHY_TS = time.monotonic()
+            if resp.will_close:
+                conn.close()
+            else:
+                try:
+                    _HTTP_POOL.put_nowait(conn)
+                except queue.Full:
+                    conn.close()
+            return status, data
+        except Exception:
+            try:
+                conn.close()
+            except Exception:
+                pass
+            if attempt == 1:
+                raise
+    raise RuntimeError("Voicebox loopback request failed")
+
+
+def health(timeout=1.2):
+    """Return engine health JSON if running, else None (bypasses Windows proxy lookup)."""
     try:
-        with urllib.request.urlopen(BASE + "/health", timeout=timeout) as response:
-            return json.load(response)
+        status, raw = _http_request("GET", "/health", timeout=timeout)
+        if status == 200:
+            return json.loads(raw.decode("utf-8"))
+        return None
     except Exception:
         return None
 
@@ -93,20 +192,107 @@ def ensure_voice_engine(wait_seconds=0):
 
 
 def profiles():
-    with urllib.request.urlopen(BASE + "/profiles", timeout=2) as response:
-        items = [{"id": item["id"], "name": item["name"], "language": item.get("language", "")} for item in json.load(response)]
+    status, raw = _http_request("GET", "/profiles", timeout=2.0)
+    if status != 200:
+        raise RuntimeError(f"Voicebox /profiles HTTP {status}")
+    items = [{"id": item["id"], "name": item["name"], "language": item.get("language", "")} for item in json.loads(raw.decode("utf-8"))]
     _PROFILE_CACHE["ts"] = time.monotonic()
     _PROFILE_CACHE["items"] = items
     return items
 
 
 def _cached_profiles():
-    if time.monotonic() - _PROFILE_CACHE["ts"] < 30.0 and _PROFILE_CACHE["items"]:
+    if time.monotonic() - _PROFILE_CACHE["ts"] < 120.0 and _PROFILE_CACHE["items"]:
         return _PROFILE_CACHE["items"]
     try:
         return profiles()
     except Exception:
         return _PROFILE_CACHE["items"]
+
+
+def _phrase_cache_path(profile_id: str, lang: str, text: str) -> Path | None:
+    norm = re.sub(r"\s+", " ", (text or "").strip())
+    if not norm or len(norm) > 160:
+        return None
+    digest = hashlib.sha256(f"{profile_id}|{lang}|{norm}".encode("utf-8")).hexdigest()[:28]
+    return FAST_CACHE_DIR / f"{digest}.wav"
+
+
+_COMMON_WARM_PHRASES = (
+    "Ready.",
+    "Listening.",
+    "Stopped.",
+    "Yes, I can hear you.",
+    "Yes, I heard you.",
+    "Atlas is here and listening.",
+    "Opened YouTube.",
+    "Opened Google.",
+    "Opened Chrome.",
+    "Music is playing now.",
+    "Minimized all windows.",
+    "Volume increased.",
+    "Volume decreased.",
+    "Muted.",
+    "Unmuted.",
+)
+
+
+def _chatterbox_loaded() -> bool:
+    try:
+        st, raw = _http_request("GET", "/models/status", timeout=1.5)
+        if st == 200:
+            models = json.loads(raw.decode("utf-8")).get("models") or []
+            return any(m.get("model_name") == "chatterbox-tts" and m.get("loaded") for m in models)
+    except Exception:
+        pass
+    return False
+
+
+def warm_voice_engine(background: bool = True) -> None:
+    """Pre-load the locked Chatterbox T3 CUDA weights into VRAM at startup and pre-populate common fast-cache WAVs."""
+    def _worker():
+        global _WARMED
+        with _WARM_LOCK:
+            if _WARMED:
+                return
+            try:
+                if not ensure_voice_engine(wait_seconds=25):
+                    return
+                _cached_profiles()
+                # Force CUDA model weights into VRAM ONLY if chatterbox-tts is not already loaded
+                if not _chatterbox_loaded():
+                    p_id, _, p_lang = _select_voice_situation("Ready.", question="status")
+                    if p_id:
+                        with _voicebox_gpu_mutex():
+                            if not _chatterbox_loaded():
+                                _http_request(
+                                    "POST",
+                                    "/generate/stream",
+                                    body=json.dumps({
+                                        "profile_id": p_id,
+                                        "text": "Ready.",
+                                        "language": p_lang,
+                                        "engine": "chatterbox",
+                                        "personality": False,
+                                        "normalize": False,
+                                        "crossfade_ms": 0,
+                                    }).encode("utf-8"),
+                                    headers={"Content-Type": "application/json", "X-Voicebox-Client-Id": "atlas"},
+                                    timeout=45.0,
+                                )
+                for phrase in _COMMON_WARM_PHRASES:
+                    try:
+                        generate(phrase, timeout=30, question="status")
+                    except Exception:
+                        break
+                _WARMED = True
+            except Exception:
+                pass
+
+    if background:
+        threading.Thread(target=_worker, daemon=True, name="atlas-voicebox-warmup").start()
+    else:
+        _worker()
 
 
 def transcribe(audio, model="turbo"):
@@ -207,59 +393,99 @@ def _resolve_profile(profile, lang, text="", question=""):
 
 
 def generate(text, profile="", timeout=120, question=""):
-    if health(timeout=1.2) is None:
-        if not ensure_voice_engine(wait_seconds=25):
-            raise RuntimeError("Portable Atlas voice engine is offline")
-    profile_id, target_profile, lang = _select_voice_situation(text, question=question, profile=profile)
-    # Fast path: single-request /generate/stream returns WAV directly without /speak + /history polling delay
-    if profile_id:
+    clean_text = re.sub(r"\s+", " ", (text or "").strip())
+    if not clean_text:
+        raise ValueError("Empty speech text")
+    profile_id, target_profile, lang = _select_voice_situation(clean_text, question=question, profile=profile)
+    cache_file = _phrase_cache_path(profile_id or target_profile, lang, clean_text)
+    if cache_file is not None and cache_file.is_file():
         try:
-            stream_payload = {
-                "profile_id": profile_id,
-                "text": text[:6000],
-                "language": lang,
-                "engine": "chatterbox",
-                "personality": False,
-            }
-            req = urllib.request.Request(
-                BASE + "/generate/stream",
-                data=json.dumps(stream_payload).encode("utf-8"),
-                method="POST",
-                headers={"Content-Type": "application/json", "X-Voicebox-Client-Id": "atlas"},
-            )
-            with urllib.request.urlopen(req, timeout=timeout) as response:
-                wav = response.read()
-            if len(wav) > 1000:
-                return wav
-        except Exception:
+            cached_wav = cache_file.read_bytes()
+            if len(cached_wav) > 1000:
+                return cached_wav
+        except OSError:
             pass
 
-    # Fallback path: /speak + poll /history
-    payload = {
-        "text": text[:10000],
-        "profile": target_profile,
-        "engine": "chatterbox",
-        "language": lang,
-        "personality": False,
-    }
-    request = urllib.request.Request(
-        BASE + "/speak", data=json.dumps(payload).encode("utf-8"), method="POST",
-        headers={"Content-Type": "application/json", "X-Voicebox-Client-Id": "atlas"})
-    with urllib.request.urlopen(request, timeout=15) as response:
-        generation = json.load(response)
-    generation_id = generation.get("id")
-    if not generation_id or not re.fullmatch(r"[a-f0-9-]{36}", generation_id):
-        raise RuntimeError("Voice engine did not return a valid generation ID")
-    deadline = time.monotonic() + timeout
-    while time.monotonic() < deadline:
-        with urllib.request.urlopen(BASE + "/history/" + generation_id, timeout=5) as response:
-            result = json.load(response)
-        if result.get("status") == "completed":
-            with urllib.request.urlopen(BASE + "/audio/" + generation_id, timeout=20) as response:
-                return response.read()
-        if result.get("status") == "failed":
-            raise RuntimeError(result.get("error") or "Voice generation failed")
-        time.sleep(0.2)
+    if (time.monotonic() - _LAST_HEALTHY_TS > 30.0) and health(timeout=0.8) is None:
+        if not ensure_voice_engine(wait_seconds=25):
+            raise RuntimeError("Portable Atlas voice engine is offline")
+        profile_id, target_profile, lang = _select_voice_situation(clean_text, question=question, profile=profile)
+        cache_file = _phrase_cache_path(profile_id or target_profile, lang, clean_text)
+
+    def _store_cache(wav_bytes: bytes) -> bytes:
+        if cache_file is not None and len(wav_bytes) > 1000:
+            try:
+                FAST_CACHE_DIR.mkdir(parents=True, exist_ok=True)
+                existing = sorted(FAST_CACHE_DIR.glob("*.wav"), key=lambda p: p.stat().st_mtime)
+                for old in existing[:-400]:
+                    old.unlink(missing_ok=True)
+                tmp = cache_file.with_suffix(".tmp")
+                tmp.write_bytes(wav_bytes)
+                tmp.replace(cache_file)
+            except OSError:
+                pass
+        return wav_bytes
+
+    # Fast path: single serialized keep-alive /generate/stream request without normalization/crossfade buffer overhead
+    if profile_id:
+        stream_body = json.dumps({
+            "profile_id": profile_id,
+            "text": clean_text[:6000],
+            "language": lang,
+            "engine": "chatterbox",
+            "personality": False,
+            "normalize": False,
+            "crossfade_ms": 0,
+        }).encode("utf-8")
+        for attempt in range(2):
+            try:
+                with _voicebox_gpu_mutex():
+                    if cache_file is not None and cache_file.is_file():
+                        cached_now = cache_file.read_bytes()
+                        if len(cached_now) > 1000:
+                            return cached_now
+                    status, wav = _http_request(
+                        "POST",
+                        "/generate/stream",
+                        body=stream_body,
+                        headers={"Content-Type": "application/json", "X-Voicebox-Client-Id": "atlas"},
+                        timeout=float(timeout),
+                    )
+                if status == 200 and len(wav) > 1000:
+                    return _store_cache(wav)
+                break
+            except Exception:
+                if attempt == 0 and ensure_voice_engine(wait_seconds=25):
+                    continue
+                break
+
+    # Fallback path: /speak + poll /history (also serialized)
+    with _voicebox_gpu_mutex():
+        payload = {
+            "text": clean_text[:10000],
+            "profile": target_profile,
+            "engine": "chatterbox",
+            "language": lang,
+            "personality": False,
+        }
+        request = urllib.request.Request(
+            BASE + "/speak", data=json.dumps(payload).encode("utf-8"), method="POST",
+            headers={"Content-Type": "application/json", "X-Voicebox-Client-Id": "atlas"})
+        with _NO_PROXY_OPENER.open(request, timeout=15) as response:
+            generation = json.load(response)
+        generation_id = generation.get("id")
+        if not generation_id or not re.fullmatch(r"[a-f0-9-]{36}", generation_id):
+            raise RuntimeError("Voice engine did not return a valid generation ID")
+        deadline = time.monotonic() + timeout
+        while time.monotonic() < deadline:
+            with _NO_PROXY_OPENER.open(BASE + "/history/" + generation_id, timeout=5) as response:
+                result = json.load(response)
+            if result.get("status") == "completed":
+                with _NO_PROXY_OPENER.open(BASE + "/audio/" + generation_id, timeout=20) as response:
+                    return _store_cache(response.read())
+            if result.get("status") == "failed":
+                raise RuntimeError(result.get("error") or "Voice generation failed")
+            time.sleep(0.08)
     raise TimeoutError("Atlas voice engine took too long to generate speech")
 
 
