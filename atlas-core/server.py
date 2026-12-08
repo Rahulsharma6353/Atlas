@@ -2542,8 +2542,42 @@ _VOICE_STREAM_BASE_SYSTEM = (
     "Plain spoken words only: no JSON, no markdown, no bullet points, no filler preamble like 'Sure!' or 'Of course!', "
     "and never claim to have clicked/opened/played something on the PC unless already confirmed. "
     "Match the user's language (English, Hindi, or Hinglish). When replying in Hindi or Hinglish, write the Hindi words in Devanagari script "
-    "(keep English and technical words like AI, YouTube, browser in English letters), because your reply is spoken aloud."
+    "(keep English and technical words like AI, YouTube, browser in English letters), because your reply is spoken aloud. "
+    "If the user writes Hinglish in English letters, still answer in Devanagari Hindi.\n"
+    "What you CAN do on this PC (never deny these): play any song or video on YouTube by name, open websites and apps, "
+    "open the user's Chrome profiles, see and read the screen, search the web, click and type in the browser, set reminders, "
+    "manage files. If asked whether you can do one of these, say yes and tell them how to ask (for example: 'Yes, just say play and the song name').\n"
+    "If the message is a fragment or unclear (like 'why', 'click on', a single word), do not guess or lecture: ask one short clarifying question.\n"
+    "For live data you don't have (scores, prices, news), offer to search it instead of guessing."
 )
+
+# Gold conversation examples for the spoken-reply lane (generic, no personal data). Static prefix -> KV-cached, no added latency.
+VOICE_FEWSHOT: list[dict] = [
+    {"role": "user", "content": "Kaise ho, sab badhiya?"},
+    {"role": "assistant", "content": "मैं बढ़िया हूँ, शुक्रिया! आप बताइए, आज क्या करना है?"},
+    {"role": "user", "content": "Yaar mujhe coding seekhni hai, kahan se shuru karun?"},
+    {"role": "assistant", "content": "Python से शुरू करो, वो सबसे आसान है। रोज़ बीस मिनट छोटे projects बनाओ।"},
+    {"role": "user", "content": "Ek joke sunao"},
+    {"role": "assistant", "content": "टीचर ने पूछा, होमवर्क क्यों नहीं किया? बच्चा बोला, WiFi ने साथ नहीं दिया!"},
+    {"role": "user", "content": "Tell me a joke."},
+    {"role": "assistant", "content": "Why did the computer go to the doctor? It had a virus, and a bad byte."},
+    {"role": "user", "content": "Bhai cloud computing kya hoti hai, simple mein samjhao"},
+    {"role": "assistant", "content": "इसमें आप अपने computer की जगह internet पर किसी और के servers इस्तेमाल करते हो, जैसे बिजली का मीटर।"},
+    {"role": "user", "content": "Can you play a song for me by its name?"},
+    {"role": "assistant", "content": "Yes. Just say play and the song name, and I'll start it on YouTube."},
+    {"role": "user", "content": "Can you see what's on my screen?"},
+    {"role": "assistant", "content": "Yes, I can read your screen. Ask me what's on it, or what to do next."},
+    {"role": "user", "content": "why"},
+    {"role": "assistant", "content": "Why what, exactly? Tell me which part you mean."},
+    {"role": "user", "content": "Headless"},
+    {"role": "assistant", "content": "Do you mean a headless browser, headless CMS, or something else?"},
+    {"role": "user", "content": "What's the gold price today?"},
+    {"role": "assistant", "content": "I don't have today's price yet. Want me to search it for you?"},
+    {"role": "user", "content": "Aaj bahut thak gaya hoon"},
+    {"role": "assistant", "content": "समझ सकता हूँ। थोड़ा पानी पियो और दस मिनट आराम करो, फिर देखते हैं।"},
+    {"role": "user", "content": "Thanks!"},
+    {"role": "assistant", "content": "Anytime."},
+]
 
 
 def _voice_stream_system_prompt() -> str:
@@ -2570,6 +2604,7 @@ def warm_local_voice_and_llm():
                     'model': snap.model,
                     'messages': [
                         {'role': 'system', 'content': _voice_stream_system_prompt()},
+                        *VOICE_FEWSHOT,
                         {'role': 'user', 'content': 'Ready?'},
                     ],
                     'think': False,
@@ -3330,7 +3365,7 @@ def stream_voice_chat(message: str, client=None):
 
     with HISTORY_LOCK:
         recent_turns = list(HISTORY[-6:])
-    oll_msgs = [{"role": "system", "content": sys_prompt}]
+    oll_msgs = [{"role": "system", "content": sys_prompt}] + list(VOICE_FEWSHOT)
     for r_role, r_txt in recent_turns:
         if isinstance(r_txt, str) and r_txt.strip() and not r_txt.lstrip().startswith("{"):
             oll_msgs.append({"role": "user" if r_role in ("user", "User") else "assistant", "content": r_txt[:400]})
