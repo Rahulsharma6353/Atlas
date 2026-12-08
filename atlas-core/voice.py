@@ -397,8 +397,11 @@ def _whisper_transcribe_pcm(pcm: bytes, model_name="turbo", *, skip_vad=False):
     samples = np.frombuffer(pcm, dtype=np.int16).astype(np.float32) / 32768.0
     peak = float(np.max(np.abs(samples)))
     rms = float(np.sqrt(np.mean(samples * samples)))
-    if peak < 0.014 or rms < 0.0032:
+    if peak < 0.006 or rms < 0.0012:
         return ""
+    # Auto-gain quiet microphones so Whisper hears normal-level speech
+    if peak < 0.35:
+        samples = np.clip(samples * min(12.0, 0.5 / max(peak, 1e-4)), -1.0, 1.0)
     hotwords = build_whisper_prompt()
     for force_cpu in (False, True):
         model = _load_whisper(model_name or "turbo", force_cpu=force_cpu)
@@ -537,8 +540,13 @@ def listen():
 
                 threading.Thread(target=_job, daemon=True, name="atlas-rolling-stt").start()
 
+            ctrl_cache = {"ts": 0.0, "ctrl": read_control()}
+            level_state = {"ts": time.monotonic(), "peak": 0.0}
             while not capture_stop.is_set():
-                ctrl = read_control()
+                now_m = time.monotonic()
+                if now_m - ctrl_cache["ts"] > 0.5:
+                    ctrl_cache.update(ts=now_m, ctrl=read_control())
+                ctrl = ctrl_cache["ctrl"]
                 if not ctrl.get("voice_enabled", True):
                     in_speech = False
                     frames.clear()
@@ -557,14 +565,18 @@ def listen():
                 arr = np.frombuffer(raw, dtype=np.int16).astype(np.float32) / 32768.0
                 f_rms = float(np.sqrt(np.mean(arr * arr)))
                 speaking_out = player.playing()
-                # Raise speech threshold slightly while Atlas is actively playing audio to reject faint room echo
-                thresh = max(0.011, noise_rms * (3.4 if speaking_out else 2.5))
+                # Adaptive threshold: low floor for quiet USB condenser mics, higher while Atlas speaks to reject echo
+                thresh = max(0.012, noise_rms * 3.4) if speaking_out else max(0.0042, noise_rms * 2.8)
                 is_voiced = f_rms >= thresh
+                level_state["peak"] = max(level_state["peak"], f_rms)
+                if now_m - level_state["ts"] >= 1.5:
+                    update(mic_level=round(level_state["peak"], 5), mic_threshold=round(thresh, 5))
+                    level_state.update(ts=now_m, peak=0.0)
 
                 if not in_speech:
                     pre_roll.append(raw)
                     if not is_voiced:
-                        noise_rms = max(0.0025, min(0.025, noise_rms * 0.96 + f_rms * 0.04))
+                        noise_rms = max(0.0012, min(0.025, noise_rms * 0.96 + f_rms * 0.04))
                         speech_onset = 0
                     else:
                         speech_onset += 1
@@ -752,10 +764,10 @@ def listen():
                            last_event={"id": time.time_ns(), "type": "heard", "text": heard_event_text})
 
                     if player.busy():
-                        if is_echo(transcript, player.answer):
+                        if player.playing() and is_echo(transcript, player.answer):
                             update(voice_state="speaking")
                             continue
-                        if not player.playing() and not is_stop(transcript) and not re.search(r"\batlas\b", transcript, flags=re.I):
+                        if player.playing() and not is_stop(transcript) and not re.search(r"\batlas\b", transcript, flags=re.I):
                             update(voice_state="speaking")
                             continue
                         player.stop()
@@ -786,8 +798,14 @@ def listen():
                                wake_state="awake" if time.time() < followup_until else "standby")
                         continue
                     if not command:
-                        update(voice_state="listening", wake_state="awake",
-                               last_atlas="Listening… speak your command.")
+                        wake_reply = "Atlas is here and listening."
+                        update(voice_state="speaking", wake_state="awake", last_atlas=wake_reply, error="",
+                               last_event={"id": time.time_ns(), "type": "assistant", "text": wake_reply})
+                        try:
+                            player.start(wake_reply, read_control(), block=False, question="Atlas")
+                        except Exception:
+                            pass
+                        followup_until = time.time() + FOLLOWUP_SECONDS
                         continue
                     if is_stop(command):
                         pending_cmd = ""
