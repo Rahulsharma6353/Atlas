@@ -368,9 +368,11 @@ def browser_intent(message):
     cleaned = bot_computer.strip_new_tab_phrase(raw_cleaned).strip(" ,.;:!?")
 
     active_site = active_external_browser_site()
+    media_subject = recent_media_subject()
     yt_play = bot_computer.parse_youtube_play_intent(raw_cleaned, active_site=active_site)
     if yt_play:
         song, p_new_tab = yt_play
+        song = bot_computer.clean_media_query(song, media_subject) or song
         u = "https://www.youtube.com/results?" + urllib.parse.urlencode({"search_query": song})
         return {
             "url": u,
@@ -384,6 +386,10 @@ def browser_intent(message):
     ctx_s = bot_computer.parse_contextual_or_site_search(raw_cleaned, active_site=active_site)
     if ctx_s:
         s_url, sk, q, s_new_tab = ctx_s
+        q_clean = bot_computer.clean_media_query(q, media_subject if sk == "youtube" else "") or q
+        if q_clean != q:
+            q = q_clean
+            s_url = bot_computer.build_site_search_url(sk, q)
         is_ctx = bool(re.search(r"\b(?:on\s+this|in\s+this|search\s+here|\bhere$|ispe|yahin)\b", cleaned, re.I))
         return {"url": s_url, "site": sk, "query": q, "new_tab": s_new_tab, "contextual": is_ctx}
 
@@ -391,6 +397,7 @@ def browser_intent(message):
     bare_search = re.fullmatch(r"search\s+(?!memory\b|for\b|web\b|on\s+google\b|in\s+google\b|youtube\b)(.+)", cleaned, re.I)
     if bare_search:
         q_bare = bare_search.group(1).strip(" \"'`,.;:!?")
+        q_bare = bot_computer.clean_media_query(q_bare, media_subject if active_site == "youtube" else "") or q_bare
         if q_bare and not re.search(r"\b(?:obsidian|vault|memory|memories|files?|folders?|downloads|documents|desktop)\b", q_bare, re.I):
             has_recent_or_open = (time.time() - _LAST_BROWSER_SESSION["ts"]) < 1800
             if not has_recent_or_open:
@@ -484,7 +491,7 @@ def browser_url(message):
 def clean_command(message):
     cleaned = message.strip()
     cleaned = re.sub(
-        r"^(?:(?:hey|hi|hello|ok|okay|yo|well|so|um|uh|sun|suno|arey|listen|atlas+|atla|atlus|atless|atlos|adlas|addless|outlast|jarvis(?!\s+(?:report|status|diagnostics|briefing)\b))\b[\s,.:;!?-]*)+",
+        r"^(?:(?:hey|hi|hello|ok|okay|yo|well|so|um|uh|then|alright|sun|suno|arey|listen|atlas+|atla|atlus|atless|atlos|adlas|addless|outlast|jarvis(?!\s+(?:report|status|diagnostics|briefing)\b))\b[\s,.:;!?-]*)+",
         "",
         cleaned,
         flags=re.I,
@@ -1186,6 +1193,26 @@ def execute_jev_action(action):
     raise ValueError("Unsupported Jev action")
 
 
+def recent_media_subject(turns: int = 6) -> str:
+    """Return the artist/person the conversation is about (e.g. "'A.P. Dhillon'" in Atlas's last reply) for 'her/his music'."""
+    try:
+        with HISTORY_LOCK:
+            recent = list(HISTORY[-turns:])
+    except Exception:
+        return ""
+    for role, text in reversed(recent):
+        if not isinstance(text, str) or role in ("user", "User"):
+            continue
+        if re.match(r"\s*(?:Playing|Opened|Searching|Searched|Clicked|Typed|Saved|Scrolled)\b", text):
+            continue
+        m = re.search(r"[\"'‘“*]{1,2}([A-Z][A-Za-z0-9.&' -]{1,38}?)[\"'’”*]{1,2}", text)
+        if m:
+            cand = m.group(1).strip(" .'")
+            if len(cand.split()) <= 5 and not re.search(r"https?|youtube\.com|www\.", cand, re.I):
+                return cand
+    return ""
+
+
 def local_response(message, routing, source="chat"):
     command = clean_command(message).strip(" .!?")
     lower = command.lower()
@@ -1496,7 +1523,9 @@ def local_response(message, routing, source="chat"):
 
     # Per-bot virtual computer live browser & save-info commands for Atlas
     import bot_computer
-    bc_res = bot_computer.manager(DATA).handle_chat_command("atlas", command, vault_path=VAULT, data_dir=DATA)
+    bc_res = bot_computer.manager(DATA).handle_chat_command(
+        "atlas", command, vault_path=VAULT, data_dir=DATA, context_subject=recent_media_subject()
+    )
     if bc_res is not None:
         try:
             if (bc_res.get("bot_computer") or {}).get("saved"):
@@ -3125,6 +3154,12 @@ def chat(message, provider="atlas", source="chat", conversation=None):
             )
         ):
             plan = dict(plan, answer=unsupported_action_reply(command))
+        if (
+            not decision.deterministic
+            and plan.get('kind') == 'reply'
+            and re.search(r"\bi\s+(?:cannot|can't|can\s+not|am\s+unable\s+to)\s+play\s+(?:a\s+)?(?:specific\s+)?(?:song|music|track|video)", str(plan.get('answer') or ''), re.I)
+        ):
+            plan = dict(plan, answer="I can play any specific song. Say 'play' and the song name, for example 'play Thinking of You by A.P. Dhillon', and I'll start it on YouTube.")
         with service.coordinator.lock:
             if context['catalog_revision'] != service.store.catalog_revision:
                 raise ValueError('Agent settings changed while planning; retry the message.')
@@ -3150,6 +3185,9 @@ def chat(message, provider="atlas", source="chat", conversation=None):
         lane=route_lane,
     )
     answer, routing = execution["answer"], execution["routing"]
+    if not str(answer or "").strip():
+        answer = "I didn't get a clear answer for that. Could you say it again with a little more detail?"
+        execution["answer"] = answer
     _remember_turn(message, answer)
     try:
         import memory_orchestrator

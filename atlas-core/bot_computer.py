@@ -457,6 +457,79 @@ def parse_youtube_play_intent(text: str, active_site: str = "") -> tuple[str, bo
     return song, new_tab
 
 
+_MEDIA_FILLER_LEAD_RE = re.compile(
+    r"^(?:(?:ok(?:ay)?|then|so|now|and|alright|fine|yes|yeah|haan|acha|accha)[\s,.]+)+",
+    re.I,
+)
+_MEDIA_TAIL_RE = re.compile(
+    r"(?:\s+(?:on|in|inside|from|using|at)\s+(?:that|it|this|there|here|"
+    r"(?:your|the|my|this|that|live|bot(?:'s)?)\s+(?:live\s+|built[\s-]?in\s+)?(?:browser|broswer|computer|tab|page|site)|"
+    r"youtube|yt))+\s*$|\s+(?:there|here)\s*$",
+    re.I,
+)
+_MEDIA_PRONOUN_RE = re.compile(
+    r"\b(?:her|his|their|that\s+(?:artist|singer|band)(?:'s)?|this\s+(?:artist|singer|band)(?:'s)?)\b",
+    re.I,
+)
+_PLAY_IT_RE = re.compile(
+    r"(?:(?:open|go)\s+(?:it\s+|that\s+)?(?:in\s+(?:your|the|my)\s+\w+\s+)?and\s+)?"
+    r"play\s+(?:it|that|this|that\s+one|this\s+one|(?:that|this|the)\s+(?:music|song|video|track))"
+    r"(?:\s+(?:now|please|again|for\s+me))?",
+    re.I,
+)
+
+
+def strip_media_filler(text: str) -> str:
+    """Drop conversational lead-ins like 'ok then', 'so', 'now' before a command."""
+    return _MEDIA_FILLER_LEAD_RE.sub("", str(text or "").strip()).strip()
+
+
+def clean_media_query(query: str, subject: str = "") -> str:
+    """Clean a spoken media query: drop 'on that'/'in your browser' tails and resolve 'her/his/their' to the subject."""
+    q = str(query or "").strip(" \"'`,.;:!?")
+    for _ in range(3):
+        nq = _MEDIA_TAIL_RE.sub("", q).strip(" ,.;:!?")
+        if nq == q:
+            break
+        q = nq
+    subj = str(subject or "").strip(" \"'`,.;:!?")
+    if _MEDIA_PRONOUN_RE.search(q):
+        whole = re.fullmatch(
+            r"(?:her|his|their)\s+(?:latest\s+|new\s+|best\s+|top\s+|popular\s+|famous\s+)?(?:music|songs?|tracks?|videos?|album|hits)",
+            q,
+            re.I,
+        )
+        if subj and whole:
+            q = f"{subj} songs"
+        else:
+            q = _MEDIA_PRONOUN_RE.sub(" ", q)
+            q = re.sub(r"\s+(?:music|song|songs|track)\s*$", "", q.strip(), flags=re.I).strip()
+            if subj and subj.casefold() not in q.casefold():
+                q = f"{q} {subj}".strip()
+    return re.sub(r"\s+", " ", q).strip(" ,.;:!?")
+
+
+def parse_named_song_intent(text: str) -> str | None:
+    """'music name - thinking of you' / 'the song is X' / 'it's called X' -> 'X'."""
+    cleaned = strip_media_filler(normalize_spoken_command(text))
+    m = re.fullmatch(
+        r"(?:the\s+)?(?:music|song|track|video|gaana)(?:\s*(?:name|title|ka\s+naam))?\s*(?:is\s+|=|-|:|–|—)\s*(.+)",
+        cleaned,
+        re.I,
+    ) or re.fullmatch(r"(?:it'?s|its|that'?s|that\s+is)\s+(?:called|named|titled)\s+(.+)", cleaned, re.I)
+    if not m:
+        return None
+    name = m.group(1).strip(" \"'`,.;:!?")
+    return name or None
+
+
+def is_play_it_intent(text: str) -> bool:
+    """'then play it', 'play that music', 'open in your browser and play that music'."""
+    cleaned = strip_media_filler(normalize_spoken_command(text))
+    cleaned = _MEDIA_TAIL_RE.sub("", cleaned).strip(" ,.;:!?")
+    return bool(_PLAY_IT_RE.fullmatch(cleaned))
+
+
 def parse_contextual_or_site_search(text: str, active_site: str = "") -> tuple[str, str, str, bool] | None:
     """Parse site-scoped ('in YouTube, search X') or contextual ('on this, search X') search intents.
 
@@ -1238,14 +1311,15 @@ class BotComputerManager:
         *,
         vault_path: Path | None = None,
         data_dir: Path | None = None,
+        context_subject: str = "",
     ) -> dict[str, Any] | None:
         """Handle natural-language live browser commands and page saving for this bot."""
-        text = str(message or "").strip()
+        text = strip_media_filler(str(message or "").strip())
         if not text:
             return None
         bid = validate_bot_id(bot_id)
         new_tab = wants_new_tab(text)
-        core_text = normalize_spoken_command(strip_new_tab_phrase(text))
+        core_text = strip_media_filler(normalize_spoken_command(strip_new_tab_phrase(text)))
         wants_save = bool(re.search(r"\b(?:and\s+)?(?:save|remember|store|keep|note\s+down|bookmark)\b", core_text, re.I))
         browser_open = self.is_browser_open(bid)
         wants_ext_chrome = bool(re.search(r"\b(?:in\s+chrome|(?:in|using|with)\s+(?:my\s+)?(?:chrome\s+)?profile)\b", core_text, re.I))
@@ -1313,6 +1387,53 @@ class BotComputerManager:
             st_cur = self._load(bid)
             cur_url = str(st_cur.get("current_url") or "")
             active_sk = site_key_from_url(cur_url)
+            subject = str(context_subject or st_cur.get("media_subject") or "").strip()
+
+            def _remember_media(query: str) -> None:
+                try:
+                    st_m = self._load(bid)
+                    st_m["last_media_query"] = query
+                    if subject:
+                        st_m["media_subject"] = subject
+                    self._save(bid, st_m)
+                except Exception:
+                    pass
+
+            def _play_youtube(query: str, p_new_tab: bool) -> dict[str, Any]:
+                yt_items_p = resolve_youtube_results(query, limit=5)
+                _remember_media(query)
+                if yt_items_p:
+                    chosen_p = yt_items_p[0]
+                    res_p = self.run_action(bid, {"action": "navigate", "url": chosen_p["url"], "new_tab": p_new_tab, "user_initiated": True})
+                    return {
+                        "answer": f"Playing **{chosen_p['title']}** on YouTube{' in a new tab' if p_new_tab else ''}.",
+                        "open_computer": True,
+                        "bot_computer": res_p,
+                    }
+                s_url_p = build_site_search_url("youtube", query)
+                res_p = self.run_action(bid, {"action": "navigate", "url": s_url_p, "new_tab": p_new_tab, "user_initiated": True})
+                return {
+                    "answer": f"Opened YouTube results for **{query}**.",
+                    "open_computer": True,
+                    "bot_computer": res_p,
+                }
+
+            # 0c-0. Named song follow-up ('music name - thinking of you') and 'then play it' / 'play that music'
+            named_song = parse_named_song_intent(text)
+            if named_song:
+                return _play_youtube(clean_media_query(named_song + (" her music" if subject else ""), subject), new_tab)
+            if is_play_it_intent(text):
+                pending = str(st_cur.get("last_media_query") or "").strip()
+                if not pending and active_sk == "youtube":
+                    pending = (urllib.parse.parse_qs(urllib.parse.urlparse(cur_url).query).get("search_query") or [""])[0].strip()
+                if pending:
+                    return _play_youtube(pending, new_tab)
+                if active_sk == "youtube" and "watch" in cur_url:
+                    return {
+                        "answer": "It's already playing in the live browser.",
+                        "open_computer": True,
+                        "bot_computer": {"ok": True, "url": cur_url, "state": self.get_state(bid)},
+                    }
 
             # 0c-i. Ordinal click on open search results / video list ('Can you click one first result?', 'click first video')
             ord_idx = parse_ordinal_result_intent(text)
@@ -1341,28 +1462,19 @@ class BotComputerManager:
             yt_play = parse_youtube_play_intent(text, active_site=active_sk)
             if yt_play:
                 song, p_new_tab = yt_play
-                yt_items = resolve_youtube_results(song, limit=5)
-                if yt_items:
-                    chosen = yt_items[0]
-                    res = self.run_action(bid, {"action": "navigate", "url": chosen["url"], "new_tab": p_new_tab, "user_initiated": True})
-                    tab_note = " in a new tab" if p_new_tab else ""
-                    return {
-                        "answer": f"Playing **{chosen['title']}** on YouTube{tab_note}.",
-                        "open_computer": True,
-                        "bot_computer": res,
-                    }
-                s_url = build_site_search_url("youtube", song)
-                res = self.run_action(bid, {"action": "navigate", "url": s_url, "new_tab": p_new_tab, "user_initiated": True})
-                return {
-                    "answer": f"Opened YouTube results for **{song}**.",
-                    "open_computer": True,
-                    "bot_computer": res,
-                }
+                song = clean_media_query(song, subject) or song
+                return _play_youtube(song, p_new_tab)
 
             # 0c-iii. Named-site & contextual search ('in YouTube, search ordinary music', 'on this, search lofi beats')
             ctx_search = parse_contextual_or_site_search(text, active_site=active_sk)
             if ctx_search:
                 s_url, sk, q, s_new_tab = ctx_search
+                q_clean = clean_media_query(q, subject if sk == "youtube" else "") or q
+                if q_clean != q:
+                    q = q_clean
+                    s_url = build_site_search_url(sk, q)
+                if sk == "youtube":
+                    _remember_media(q)
                 res = self.run_action(bid, {"action": "navigate", "url": s_url, "new_tab": s_new_tab, "user_initiated": True})
                 tab_note = " in a new tab" if s_new_tab else ""
                 return {
@@ -1376,6 +1488,9 @@ class BotComputerManager:
                 m_bare_s = re.fullmatch(r"(?:search(?:\s+for)?|look\s+up|find)\s+(.+)", core_text, re.I)
                 if m_bare_s:
                     q_bare = m_bare_s.group(1).strip(" \"'`,.;:!?")
+                    q_bare = clean_media_query(q_bare, subject if active_sk == "youtube" else "") or q_bare
+                    if active_sk == "youtube":
+                        _remember_media(q_bare)
                     if q_bare and not re.search(r"\b(?:memory|obsidian|vault|files?|folder|downloads|documents|desktop)\b", q_bare, re.I):
                         sk_use = active_sk if active_sk in ("youtube", "google", "github", "wikipedia", "reddit", "amazon", "gmail", "drive", "canva") else "google"
                         s_url = build_site_search_url(sk_use, q_bare)
