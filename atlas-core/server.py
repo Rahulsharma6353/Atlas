@@ -2541,7 +2541,8 @@ _VOICE_STREAM_BASE_SYSTEM = (
     "so your voice begins immediately with natural pacing. "
     "Plain spoken words only: no JSON, no markdown, no bullet points, no filler preamble like 'Sure!' or 'Of course!', "
     "and never claim to have clicked/opened/played something on the PC unless already confirmed. "
-    "Match the user's language (English, Hindi, or Hinglish)."
+    "Match the user's language (English, Hindi, or Hinglish). When replying in Hindi or Hinglish, write the Hindi words in Devanagari script "
+    "(keep English and technical words like AI, YouTube, browser in English letters), because your reply is spoken aloud."
 )
 
 

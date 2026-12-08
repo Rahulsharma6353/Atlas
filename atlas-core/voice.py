@@ -104,8 +104,8 @@ _INCOMPLETE_TAIL_RE = re.compile(
 
 
 def is_incomplete_command(text: str) -> bool:
-    """Return True when a spoken chunk looks cut off mid-sentence (e.g. 'can you open a' or 'browser in your')."""
-    cleaned = str(text or "").strip()
+    """Return True when a spoken chunk looks cut off mid-sentence (e.g. 'can you open a', 'click on', 'open,')."""
+    cleaned = str(text or "").strip().rstrip(" ,;:-—–")
     if not cleaned:
         return False
     if _INCOMPLETE_SOLO_RE.fullmatch(cleaned):
@@ -491,7 +491,7 @@ def listen():
         update(last_event={"id": time.time_ns(), "type": "status", "message": f"Whisper warmup: {exc}"[:200]})
 
     FRAME_SAMPLES = 480          # 30ms @ 16 kHz
-    SILENCE_END_FRAMES = 13      # 390ms crisp human end-of-turn silence
+    SILENCE_END_FRAMES = 15      # 450ms natural human end-of-turn silence
     INCOMPLETE_END_FRAMES = 25   # 750ms extra patience when partial ends mid-clause ("can you open a")
     MIN_VOICED_FRAMES = 6        # 180ms minimum real speech
     MAX_UTTERANCE_FRAMES = 600   # 18s safety cap
@@ -710,7 +710,7 @@ def listen():
                     try:
                         pcm_bytes, pre_text = utterance_queue.get(timeout=0.35)
                     except queue.Empty:
-                        if pending_cmd and (time.monotonic() - pending_since) >= 1.25:
+                        if pending_cmd and (time.monotonic() - pending_since) >= 2.4:
                             flushed = pending_cmd.strip()
                             pending_cmd = ""
                             pending_since = 0.0
@@ -781,7 +781,7 @@ def listen():
                             followup_until = time.time() + FOLLOWUP_SECONDS
                             continue
 
-                    if pending_cmd and (time.monotonic() - pending_since) < 3.5 and not is_stop(transcript):
+                    if pending_cmd and (time.monotonic() - pending_since) < 5.0 and not is_stop(transcript):
                         tail_part = re.sub(r"^\s*(?:(?:hey|hi|hello|ok|okay)\s+)*atlas\b[\s,.:;!?-]*", "", transcript, flags=re.I).strip()
                         command = (pending_cmd.rstrip(" ,.;:-") + " " + tail_part).strip() if tail_part else pending_cmd
                         followup_until = time.time() + FOLLOWUP_SECONDS

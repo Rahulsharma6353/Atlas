@@ -218,6 +218,73 @@ def _phrase_cache_path(profile_id: str, lang: str, text: str) -> Path | None:
     return FAST_CACHE_DIR / f"{digest}.wav"
 
 
+_DEVA_CACHE: dict[str, str] = {}
+_DEVA_LOCK = threading.Lock()
+_ROMAN_HINDI_WORDS = re.compile(
+    r"\b(?:kya|hai|hain|nahi|nahin|mera|meri|mere|mujhe|aap|aapka|aapki|aapke|aapko|tum|tumhe|kaise|kyun|kyunki|"
+    r"karo|karna|kar|raha|rahi|rahe|gaya|gayi|sakta|sakti|sakte|hoon|hun|ho|tha|thi|the|bhi|abhi|aaj|kal|"
+    r"woh|wo|yeh|ye|accha|acha|theek|thik|bilkul|chalo|batao|bolo|dekho|kuch|sab|bahut|bohot|aur|lekin|"
+    r"par|pe|mein|ko|ka|ki|ke|se|wala|wali|hamesha|kabhi|matlab|pata|samajh|zaroor|haan|na)\b",
+    re.I,
+)
+
+
+def is_roman_hinglish(text: str) -> bool:
+    """True for Hindi written in English letters ('Kya aapko pata hai...') that the TTS mispronounces."""
+    t = str(text or "")
+    if re.search(r"[\u0900-\u097f]", t):
+        return False
+    words = re.findall(r"[A-Za-z']+", t)
+    if len(words) < 2:
+        return False
+    hits = len(_ROMAN_HINDI_WORDS.findall(t))
+    return hits >= 2 and hits / len(words) >= 0.2
+
+
+def to_devanagari_for_speech(text: str, timeout: float = 4.0) -> str:
+    """Convert romanized Hindi/Hinglish to Devanagari for pronunciation (English/tech words stay in English letters)."""
+    src = re.sub(r"\s+", " ", str(text or "").strip())
+    if not src or not is_roman_hinglish(src):
+        return src
+    with _DEVA_LOCK:
+        if src in _DEVA_CACHE:
+            return _DEVA_CACHE[src]
+    try:
+        body = json.dumps({
+            "model": os.environ.get("ATLAS_TRANSLIT_MODEL", "atlas-agent:latest"),
+            "messages": [
+                {"role": "system", "content": (
+                    "Transliterate the user's Hinglish (Hindi written in English letters) into Devanagari script for a text-to-speech engine. "
+                    "Keep English words, brand names and technical terms (AI, YouTube, browser, app, agent) in English letters. "
+                    "Do not translate, do not add or remove words, keep punctuation. Output ONLY the converted sentence."
+                )},
+                {"role": "user", "content": "Kya aapko pata hai, main YouTube khol sakta hoon."},
+                {"role": "assistant", "content": "क्या आपको पता है, मैं YouTube खोल सकता हूँ।"},
+                {"role": "user", "content": src},
+            ],
+            "think": False,
+            "stream": False,
+            "keep_alive": "24h",
+            "options": {"temperature": 0.0, "num_predict": max(48, min(220, len(src) * 2)), "num_ctx": 8192},
+        }).encode("utf-8")
+        req = urllib.request.Request("http://127.0.0.1:11434/api/chat", data=body,
+                                     headers={"Content-Type": "application/json"}, method="POST")
+        with _NO_PROXY_OPENER.open(req, timeout=timeout) as resp:
+            out = str((json.load(resp).get("message") or {}).get("content") or "").strip()
+        out = re.sub(r"<think>.*?</think>", "", out, flags=re.S).strip().strip("\"'`").splitlines()[0].strip() if out else ""
+        deva_chars = len(re.findall(r"[\u0900-\u097f]", out))
+        # Accept only a plausible transliteration (mostly Devanagari, similar length)
+        if out and deva_chars >= 4 and 0.5 <= len(out) / max(len(src), 1) <= 1.6:
+            with _DEVA_LOCK:
+                if len(_DEVA_CACHE) > 500:
+                    _DEVA_CACHE.clear()
+                _DEVA_CACHE[src] = out
+            return out
+    except Exception:
+        pass
+    return src
+
+
 _COMMON_WARM_PHRASES = (
     "Ready.",
     "Listening.",
@@ -396,6 +463,8 @@ def generate(text, profile="", timeout=120, question=""):
     clean_text = re.sub(r"\s+", " ", (text or "").strip())
     if not clean_text:
         raise ValueError("Empty speech text")
+    # Romanized Hinglish is mispronounced by the TTS; speak it from Devanagari (same locked trained voice)
+    clean_text = to_devanagari_for_speech(clean_text)
     profile_id, target_profile, lang = _select_voice_situation(clean_text, question=question, profile=profile)
     cache_file = _phrase_cache_path(profile_id or target_profile, lang, clean_text)
     if cache_file is not None and cache_file.is_file():
